@@ -67,7 +67,7 @@ Afterburner's RTCore64, and a game anti-cheat that can kill processes and turn o
 | Check | Why it matters |
 |---|---|
 | **LOLDrivers by file hash** (SHA-256, SHA-1, MD5) | the exact file is a known weapon |
-| **LOLDrivers by Authenticode hash** | the hash Windows itself uses: it ignores the signature and checksum, so a known driver re-signed or padded by an attacker still matches |
+| **LOLDrivers by Authenticode hash** (SHA-256, SHA-1) | the hash Windows itself uses: it ignores the signature and checksum, so a known driver re-signed or padded by an attacker still matches |
 | **What the driver can do** (its imports and code) | a device any program can open by name, with physical memory mapping, process killing, cross-process memory access or a CR0 write behind it: the shape of every BYOVD driver, listed or not |
 | Malicious vs vulnerable | a malicious match is malware on your PC; a vulnerable one is a door any program can use |
 | Running or only installed | a loaded vulnerable driver is usable right now |
@@ -85,7 +85,8 @@ driver. *Reachable* means it creates a symbolic link to its device without an ac
 `MmCopyVirtualMemory`, `KeStackAttachProcess`, `\Device\PhysicalMemory` or `mov cr0` in its code. Plug and Play
 hardware drivers (GPU, audio, storage) are left out: they map physical memory for good reasons, and user mode
 reaches them through device interfaces whose access the device class controls. Windows' own drivers are
-left out too.
+left out too, when Windows says their signature is valid: a certificate that only calls itself "Microsoft
+Windows" does not count.
 
 Measured on a real PC: of 440 drivers, it flagged 10. Nine are small "I/O library" drivers from tuning,
 RGB and monitoring tools (RTCore64, AsIO3, MsIo64, NTIOLib, IOMap64 and three CPU-Z builds among them), the
@@ -120,6 +121,22 @@ pip install git+https://github.com/njuj/driver-guard
 
 or `python -m driverguard` from a clone. Python 3.10+, no dependencies.
 
+## How sure it is
+
+Every finding in `--json` says how sure it is (`confidence`) and why (`evidence`). Confidence is about the
+claim in the title; severity is about how much it matters.
+
+| Confidence | When |
+|---|---|
+| confirmed | a file or Authenticode hash match; Windows' own signature verdict; a running driver whose file is gone; a registry setting |
+| suspicious | the BYOVD shape (the evidence lists the imports and code offsets behind each capability); a driver in a folder ordinary programs can write to, judged by its path |
+| weak | the same file name as a listed driver with no matching hash; an odd extension or a random-looking name |
+
+A match on a LOLDrivers entry that LOLDrivers has not verified says so in its evidence. The JSON is
+`schema_version: 2`; next to 0.2.0's fields it adds `catalogue` (entries and age, or `null` when none was
+used), `authentihash_sha1`, `loldrivers.verified`, `capabilities.evidence`, `capabilities.complete`, and
+`confidence` and `evidence` on each finding.
+
 ## If it finds something
 
 - **Vulnerable driver:** uninstall or update the program that installed it, then turn on
@@ -128,6 +145,47 @@ or `python -m driverguard` from a clone. Python 3.10+, no dependencies.
 - **Malicious driver:** the PC is compromised. Back up your files and reinstall Windows.
 
 `driver-guard` changes nothing on the system: it only reads.
+
+## Safety and limits
+
+* **Read-only.** It never loads, unloads, starts or stops a driver and never opens a handle to one. It reads
+  driver files as data, asks Windows for its driver services, loaded module names and signature verdicts,
+  and reads three registry values.
+* **Bounded work on forged files.** Driver files are attacker-controlled input, so what their headers
+  ask for is bounded:
+
+  | Limit | Value |
+  |---|---|
+  | driver file read | 512 MB (the largest driver on the test PC, an NVIDIA display driver, is 98 MB); a bigger file is reported at `low` as not read |
+  | sections read for capabilities | 96, the Windows loader's own limit; overlapping code sections are searched once |
+  | import descriptors and entries | 16,384 (Windows' tcpip.sys has 818 imports); a longer table is reported at `low`: what the driver can do was not fully read |
+  | Authenticode hash | not computed when the sections overlap (the file hashes are still matched) |
+  | catalogue download | 128 MB |
+
+  Measured on forged files before and after these limits: a 4.8 MB driver with 20,000 sections that all
+  cover the file took 86 s to hash (0.01 s now); 96 code sections over a 32 MB file took 23 s to
+  search (0.19 s); a 300 MB catalogue answer took 10.7 s and 7.4 GB of memory (refused in 0.16 s).
+* **The catalogue** comes over HTTPS from loldrivers.io only. Entries with missing ids or values of the
+  wrong type are skipped, not fatal; a file that is not a LOLDrivers catalogue, or lists no drivers, is
+  reported as an error. If `--update` fails, the cached catalogue is used and the run says so. With no
+  catalogue at all, the report ends with "not checked against LOLDrivers", never "no known vulnerable
+  drivers", and the JSON has `"catalogue": null`.
+* **Terminal safety.** Paths, service names, a driver's version information, signer names and catalogue
+  text, and catalogue error messages, are printed with control characters and bidi or invisible marks escaped (`\x1b`, `\u202e`): a file
+  or service name cannot move the cursor, retitle the terminal, hide a line or reverse a name. The JSON
+  output escapes them as JSON does.
+* **Known limitations.**
+  - The capability check is static. A driver that finds its kernel functions at run time
+    (`MmGetSystemRoutineAddress`) or is packed shows none of them, and a flagged driver may still check
+    who calls it in code `driver-guard` does not follow.
+  - LOLDrivers publishes no signature for its catalogue, so its integrity rests on HTTPS. The cached index
+    is in the user's profile, where any program running as that user can change it.
+  - A catalogue answer under the 128 MB limit is parsed in memory: 126 MB of empty entries took 3.2 GB.
+  - Without a catalogue the exit code still only reflects findings: `0` does not mean the hashes were
+    checked. Read `catalogue` in the JSON.
+  - The location check goes by the path (Temp, a user folder, ProgramData); it does not read the
+    folder's access list.
+  - The FIFO test runs on Linux and macOS only (Windows has no FIFOs in the file system).
 
 ## Tests
 
@@ -138,7 +196,10 @@ python -m unittest discover -s tests -t . -v
 Catalogue lookups and every rule are tested against a made-up catalogue. The capability reader is tested on
 minimal driver images built in the test (an open device with each weapon, an access list, a PnP driver, a
 `wrmsr` byte pair alone, a Windows-signed driver) and on 400 randomly damaged files; on Windows the Authenticode
-hash is checked against Windows' own on real drivers, and the live inventory is read.
+hash is checked against Windows' own on real drivers, and the live inventory is read. `tests/test_hostile.py`
+holds forged drivers (overlapping sections, import tables past the limit or behind 64 descriptors), damaged
+catalogues, a catalogue server answering more than the limit, and names carrying terminal escapes and bidi
+marks.
 
 ## License
 

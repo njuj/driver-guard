@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 from dataclasses import dataclass, field
 
 from . import caps as capslib
@@ -11,6 +12,7 @@ from . import pe
 from .lol import Catalogue, Entry
 
 SEVERITIES = ["critical", "high", "medium", "low", "info"]
+MAX_FILE = 512 * 2**20          # five times the largest driver measured (an NVIDIA display driver, 98 MB)
 
 
 @dataclass
@@ -18,6 +20,8 @@ class Finding:
     severity: str
     title: str
     detail: str = ""
+    confidence: str = ""            # confirmed | suspicious | weak: how sure the title is, not how bad
+    evidence: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -31,6 +35,7 @@ class Driver:
     exists: bool = False
     hashes: dict | None = None
     auth: str | None = None
+    auth_sha1: str | None = None
     sig: dict | None = None
     match: tuple[Entry, str] | None = None
     caps: capslib.Caps | None = None
@@ -49,23 +54,47 @@ class Driver:
         return min((f.severity for f in self.findings), key=SEVERITIES.index, default="")
 
 
+def _not_read(d: Driver, mode: int, size: int) -> bool:
+    if not stat.S_ISREG(mode):
+        d.findings.append(Finding("info", "not a regular file, not read", confidence="confirmed"))
+    elif size > MAX_FILE:
+        d.findings.append(Finding("low", f"not read: {size / 2**20:.0f} MB, over the {MAX_FILE // 2**20} MB limit",
+                                  "not hashed or checked against LOLDrivers", "confirmed"))
+    else:
+        return False
+    d.exists = True
+    return True
+
+
 def read(d: Driver, catalogue: Catalogue | None) -> None:
     try:
-        data = open(d.path, "rb").read()
+        st = os.stat(d.path)
+        if _not_read(d, st.st_mode, st.st_size):
+            return
+        # the file can be swapped or grow after the check: a FIFO must not block open(), and the read is bounded
+        fd = os.open(d.path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0))
+        with open(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if _not_read(d, st.st_mode, st.st_size):
+                return
+            data = f.read(MAX_FILE + 1)
+        if _not_read(d, st.st_mode, len(data)):
+            return
     except OSError as e:
         d.exists = os.path.exists(d.path)
         if d.exists:
-            d.findings.append(Finding("info", "could not read the file", str(e)))
+            d.findings.append(Finding("info", "could not read the file", str(e), "confirmed"))
         return
     d.exists = True
     d.hashes = pe.file_hashes(data)
     try:
-        d.auth = pe.authentihash(data)
+        auth = pe.authentihashes(data)
+        d.auth, d.auth_sha1 = auth["sha256"], auth["sha1"]
     except pe.PEError:
         d.auth = None
     d.caps = capslib.capabilities(data)
     if catalogue:
-        d.match = catalogue.by_hash(d.hashes, d.auth)
+        d.match = catalogue.by_hash(d.hashes, d.auth, d.auth_sha1)
 
 
 def _location(path: str) -> str | None:
@@ -78,7 +107,8 @@ def _location(path: str) -> str | None:
 
 
 def _windows_own(d: Driver) -> bool:
-    return "CN=Microsoft Windows," in ((d.sig or {}).get("signer") or "") + ","
+    sig = d.sig or {}
+    return sig.get("status") == "Valid" and "CN=Microsoft Windows," in (sig.get("signer") or "") + ","
 
 
 def judge(d: Driver, catalogue: Catalogue | None) -> None:
@@ -88,21 +118,26 @@ def judge(d: Driver, catalogue: Catalogue | None) -> None:
     can = f" It can: {c.describe()}." if c and c.found else ""
     if d.match:
         entry, how = d.match
+        why = [f"{how} with LOLDrivers {entry.id}" +
+               ("" if entry.verified else " (an entry LOLDrivers has not verified)")]
         if entry.category.lower().startswith("malicious"):
             f.append(Finding("critical", f"MALICIOUS driver (LOLDrivers: {entry.names[0] if entry.names else entry.id})",
-                             f"{how}; {where}. This file is malware, not a buggy driver.{can} {entry.link}"))
+                             f"{how}; {where}. This file is malware, not a buggy driver.{can} {entry.link}",
+                             "confirmed", why))
         else:
             use = entry.usecase or "abused by attackers"
             f.append(Finding("high" if d.running else "medium",
                              f"known vulnerable driver: {use}",
                              f"{how}; {where}. Any program on this PC can use it to reach the kernel: "
-                             f"kill antivirus, hide, read passwords from memory.{can} {entry.link}"))
+                             f"kill antivirus, hide, read passwords from memory.{can} {entry.link}", "confirmed",
+                             why))
     candidate = bool(c and not d.match and c.byovd and not _windows_own(d))
     same = catalogue.by_name(d.filename) if catalogue and d.exists and not d.match else None
     if same and not candidate:
         f.append(Finding("info" if _windows_own(d) else "low",
                          "same file name as a known vulnerable driver, but not a listed build",
-                         f"most likely a fixed version: keep the program that installed it updated; {same.link}"))
+                         f"most likely a fixed version: keep the program that installed it updated; {same.link}",
+                         "weak", [f"file name listed in LOLDrivers {same.id}; no hash matches"]))
 
     if candidate:
         f.append(Finding("medium" if d.running else "low",
@@ -112,35 +147,43 @@ def judge(d: Driver, catalogue: Catalogue | None) -> None:
                           if same else "no catalogue lists this build, but it has what attack tools look for in a driver: a device ") +
                          "ordinary programs can open by name (no access list), and kernel primitives behind it. "
                          "Keep it only if you use the hardware or tool it came with" +
-                         (f"; it also can: {capslib.WORDS['msr']}" if "msr" in c.found else "")))
+                         (f"; it also can: {capslib.WORDS['msr']}" if "msr" in c.found else ""),
+                         "suspicious", c.evidence + ([f"file name listed in LOLDrivers {same.id}"] if same else [])))
+    if c and not c.complete:
+        f.append(Finding("low", f"import table past {capslib.MAX_THUNKS} entries: what it can do was not fully read",
+                         confidence="confirmed"))
 
     if d.sig and not d.match:
         status, signer = d.sig.get("status", ""), d.sig.get("signer", "")
+        why = [f"Windows Authenticode verdict: {status}"]
         if status == "NotSigned":
             f.append(Finding("high" if d.running else "medium", "not signed",
-                             "Windows refuses unsigned drivers unless signing checks were weakened"))
+                             "Windows refuses unsigned drivers unless signing checks were weakened", "confirmed", why))
         elif status == "HashMismatch":
-            f.append(Finding("high", "signature does not match the file", "the file was changed after signing"))
+            f.append(Finding("high", "signature does not match the file", "the file was changed after signing",
+                             "confirmed", why))
         elif status and status != "Valid":
-            f.append(Finding("low", f"signature not trusted ({status})", signer))
+            f.append(Finding("low", f"signature not trusted ({status})", signer, "confirmed", why))
 
     if d.exists:
         risk = _location(d.path)
         if risk:
             f.append(Finding(risk, "driver kept in a folder ordinary programs can write to",
                              "any program can swap this file, and drivers belong in Windows\\System32\\drivers "
-                             "or the driver store"))
+                             "or the driver store", "suspicious",
+                             ["judged by the path; the folder's access list is not read"]))
         stem, _, ext = d.filename.rpartition(".")
         if ext.lower() not in ("sys", "dll"):
-            f.append(Finding("low", f"driver file without a .sys extension (.{ext or 'none'})"))
+            f.append(Finding("low", f"driver file without a .sys extension (.{ext or 'none'})", confidence="weak"))
         elif re.fullmatch(r"[0-9a-f]{8,}", stem.lower()):
-            f.append(Finding("low", "random-looking file name"))
+            f.append(Finding("low", "random-looking file name", confidence="weak"))
     elif d.service:
         if d.running:
             f.append(Finding("high", "running, but its file is gone",
-                             "a driver that deletes itself after loading is a rootkit habit"))
+                             "a driver that deletes itself after loading is a rootkit habit", "confirmed",
+                             ["listed as running; the file at its service path does not exist"]))
         elif d.start not in ("Disabled",) and d.path:
-            f.append(Finding("info", "service left behind by an uninstalled program", d.path))
+            f.append(Finding("info", "service left behind by an uninstalled program", d.path, "confirmed"))
 
 
 def hardening(h: dict) -> list[Finding]:
@@ -148,11 +191,12 @@ def hardening(h: dict) -> list[Finding]:
     if h.get("blocklist", "").startswith("off"):
         out.append(Finding("medium", "Microsoft's vulnerable driver blocklist is off",
                            "Windows Security → Device security → Core isolation → "
-                           "Microsoft Vulnerable Driver Blocklist"))
+                           "Microsoft Vulnerable Driver Blocklist", "confirmed", [f"blocklist: {h['blocklist']}"]))
     if h.get("memory_integrity") == "off":
         out.append(Finding("info", "memory integrity (HVCI) is off",
                            "with it on, Windows enforces the blocklist and blocks many kernel exploits; "
-                           "Core isolation → Memory integrity (some old drivers stop it from turning on)"))
+                           "Core isolation → Memory integrity (some old drivers stop it from turning on)",
+                           "confirmed", ["HypervisorEnforcedCodeIntegrity Enabled is not 1"]))
     return out
 
 

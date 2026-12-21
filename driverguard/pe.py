@@ -20,6 +20,11 @@ def file_hashes(data: bytes) -> dict[str, str]:
 
 
 def authentihash(data: bytes, algo: str = "sha256") -> str:
+    return authentihashes(data, (algo,))[algo]
+
+
+def authentihashes(data: bytes, algos=("sha256", "sha1")) -> dict[str, str]:
+    """Several Authenticode hashes in one pass: LOLDrivers lists some samples by SHA-1 only."""
     try:
         if data[:2] != b"MZ":
             raise PEError("not a PE file")
@@ -38,12 +43,9 @@ def authentihash(data: bytes, algo: str = "sha256") -> str:
         cert_off, cert_size = struct.unpack_from("<II", data, secdir)
     except struct.error:
         raise PEError("truncated header") from None
-    h = hashlib.new(algo)
-    h.update(data[:checksum])
-    h.update(data[checksum + 4:secdir])
-    h.update(data[secdir + 8:size_of_headers])
     sections = []
     sec = opt + opt_size
+    covered = 0
     for i in range(nsec):
         try:
             rawsize, raw = struct.unpack_from("<II", data, sec + 40 * i + 16)
@@ -51,11 +53,23 @@ def authentihash(data: bytes, algo: str = "sha256") -> str:
             raise PEError("truncated section table") from None
         if rawsize:
             sections.append((raw, rawsize))
+            covered += max(0, min(raw + rawsize, len(data)) - raw)
+    if covered > len(data):                             # overlapping sections would hash the same bytes again
+        raise PEError("sections overlap")
+    view = memoryview(data)
+    hs = [hashlib.new(a) for a in algos]
+
+    def update(chunk):
+        for h in hs:
+            h.update(chunk)
+    update(view[:checksum])
+    update(view[checksum + 4:secdir])
+    update(view[secdir + 8:size_of_headers])
     hashed = size_of_headers
     for raw, rawsize in sorted(sections):
-        h.update(data[raw:raw + rawsize])
+        update(view[raw:raw + rawsize])
         hashed += rawsize
     end = len(data) - (cert_size if cert_off and cert_off + cert_size <= len(data) else 0)
     if end > hashed:
-        h.update(data[hashed:end])                      # data after the sections, minus the certificate table
-    return h.hexdigest()
+        update(view[hashed:end])                        # data after the sections, minus the certificate table
+    return {a: h.hexdigest() for a, h in zip(algos, hs)}

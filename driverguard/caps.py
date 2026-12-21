@@ -8,6 +8,7 @@ gdrv, the "Terminator" AV killers) all have both; most drivers have neither."""
 
 from __future__ import annotations
 
+import re
 import struct
 
 # import name -> (capability id, plain words)
@@ -31,6 +32,8 @@ SECURE = {"IoCreateDeviceSecure", "WdmlibIoCreateDeviceSecure"}         # with a
 PNP = {"IoRegisterDeviceInterface", "IoAttachDeviceToDeviceStack", "IoAttachDeviceToDeviceStackSafe",
        "PcInitializeAdapterDriver", "StorPortInitialize", "NdisMRegisterMiniportDriver"}
 PHYS_DEVICE = "\\Device\\PhysicalMemory".encode("utf-16-le")
+MOV_CR0 = re.compile(rb"\x0f\x22[\xc0-\xc7]")
+MAX_THUNKS = 16384                  # import descriptors and entries read; Windows' tcpip.sys has 818 imports
 WEAPONS = {"physmem", "kill", "vmem", "cr"}     # what BYOVD tools use; a wrmsr byte pair alone is too common to count
 WORDS = {"msr": "write CPU model-specific registers", "cr": "switch off kernel write protection (CR0)",
          "physmem": "map physical memory", "kill": "kill any process",
@@ -38,11 +41,14 @@ WORDS = {"msr": "write CPU model-specific registers", "cr": "switch off kernel w
 
 
 class Caps:
-    def __init__(self, imports: set[str], found: dict[str, str], device: bool, secure: bool):
+    def __init__(self, imports: set[str], found: dict[str, str], device: bool, secure: bool,
+                 evidence: list[str] | None = None, complete: bool = True):
         self.imports = imports
         self.found = found                        # capability id -> plain words
         self.device = device                      # a symbolic link: any program can open it by name
         self.secure = secure                      # the device was created with an access list
+        self.evidence = evidence or []            # the imports and code that gave each capability
+        self.complete = complete                  # False when the import table was longer than MAX_THUNKS
 
     @property
     def weapons(self) -> list[str]:
@@ -76,7 +82,7 @@ def _sections(data: bytes, lfanew: int):
     return out
 
 
-def _imports(data: bytes, lfanew: int, sections) -> set[str]:
+def _imports(data: bytes, lfanew: int, sections) -> tuple[set[str], bool]:
     opt = lfanew + 24
     magic = struct.unpack_from("<H", data, opt)[0]
     dirs = opt + (96 if magic == 0x10B else 112)
@@ -94,40 +100,50 @@ def _imports(data: bytes, lfanew: int, sections) -> set[str]:
         return data[o:end if end != -1 else o + 256].decode("latin-1")
 
     names: set[str] = set()
+    budget = MAX_THUNKS
     d = off(imp_rva) if imp_rva else None
-    for _ in range(64):                                           # descriptors, bounded
-        if d is None or d + 20 > len(data):
-            break
+    while d is not None and d + 20 <= len(data):
         oft, _, _, name_rva, ft = struct.unpack_from("<IIIII", data, d)
         if not (oft or name_rva or ft):
             break
+        d += 20
+        if not budget:
+            return names, False
+        budget -= 1
         t = off(oft or ft)
-        for _ in range(4096):                                     # thunks, bounded
-            if t is None or t + (8 if wide else 4) > len(data):
-                break
+        while t is not None and t + (8 if wide else 4) <= len(data):
             v = struct.unpack_from("<Q" if wide else "<I", data, t)[0]
             if not v:
                 break
+            if not budget:
+                return names, False
+            budget -= 1
             if not v >> (63 if wide else 31):                     # by name, not by ordinal
                 h = off(v & 0x7FFFFFFF)
                 if h is not None:
                     names.add(cstr(h + 2))
             t += 8 if wide else 4
-        d += 20
-    return names
+    return names, True
 
 
-def _code_patterns(data: bytes, sections) -> dict[str, str]:
-    found = {}
-    for _, _, raw, rawsize, chars in sections:
+def _code_patterns(data: bytes, sections) -> tuple[dict[str, str], list[str]]:
+    found, evidence, ranges = {}, [], []
+    for _, _, raw, rawsize, chars in sorted(sections, key=lambda s: s[2]):
         if not chars & 0x20000000:                                # IMAGE_SCN_MEM_EXECUTE
             continue
-        code = data[raw:raw + rawsize]
-        if b"\x0f\x30" in code:                                   # wrmsr
+        end = min(raw + rawsize, len(data))
+        if ranges and raw < ranges[-1][1]:                        # overlapping sections are searched once
+            ranges[-1][1] = max(ranges[-1][1], end)
+        elif raw < end:
+            ranges.append([raw, end])
+    for start, end in ranges:
+        if "msr" not in found and (at := data.find(b"\x0f\x30", start, end)) != -1:      # wrmsr
             found["msr"] = WORDS["msr"]
-        if any(b"\x0f\x22" + bytes([0xC0 + r]) in code for r in range(8)):   # mov cr0, reg
+            evidence.append(f"wrmsr in code at file offset {at:#x}")
+        if "cr" not in found and (m := MOV_CR0.search(data, start, end)):              # mov cr0, reg
             found["cr"] = WORDS["cr"]
-    return found
+            evidence.append(f"mov cr0 in code at file offset {m.start():#x}")
+    return found, evidence
 
 
 def capabilities(data: bytes) -> Caps | None:
@@ -139,14 +155,17 @@ def capabilities(data: bytes) -> Caps | None:
         if data[lfanew:lfanew + 4] != b"PE\0\0":
             return None
         sections = _sections(data, lfanew)
-        imports = _imports(data, lfanew, sections)
-        found = _code_patterns(data, sections)
+        imports, complete = _imports(data, lfanew, sections)
+        found, evidence = _code_patterns(data, sections)
     except (struct.error, IndexError):
         return None
-    for name in imports:
+    for name in sorted(imports):
         if name in IMPORTS:
             cid, words = IMPORTS[name]
             found.setdefault(cid, words)
+        if name in IMPORTS or name in DEVICE or name in SECURE or name in PNP:
+            evidence.append(f"imports {name}")
     if PHYS_DEVICE in data and "ZwOpenSection" in imports:
         found.setdefault("physmem", WORDS["physmem"])
-    return Caps(imports, found, bool(imports & DEVICE), bool(imports & SECURE))
+        evidence.append("opens \\Device\\PhysicalMemory (ZwOpenSection)")
+    return Caps(imports, found, bool(imports & DEVICE), bool(imports & SECURE), evidence, complete)
