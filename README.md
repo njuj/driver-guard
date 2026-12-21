@@ -171,7 +171,7 @@ used), `authentihash_sha1`, `loldrivers.verified`, `capabilities.evidence`, `cap
   catalogue at all, the report ends with "not checked against LOLDrivers", never "no known vulnerable
   drivers", and the JSON has `"catalogue": null`.
 * **Terminal safety.** Paths, service names, a driver's version information, signer names and catalogue
-  text are printed with control characters and bidi or invisible marks escaped (`\x1b`, `\u202e`): a file
+  text, and catalogue error messages, are printed with control characters and bidi or invisible marks escaped (`\x1b`, `\u202e`): a file
   or service name cannot move the cursor, retitle the terminal, hide a line or reverse a name. The JSON
   output escapes them as JSON does.
 * **Known limitations.**

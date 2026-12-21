@@ -136,6 +136,18 @@ class Files(unittest.TestCase):
         self.assertIsNone(d.hashes)
         self.assertIn("not read", d.findings[0].title)
 
+    def test_file_that_grows_after_the_check_is_not_read_whole(self):
+        small = os.stat_result((0o100644, 0, 0, 1, 0, 0, 10, 0, 0, 0))     # a regular 10-byte file
+        with tempfile.TemporaryDirectory() as t:
+            path = Path(t) / "grow.sys"
+            path.write_bytes(make_driver(OPEN_DEVICE))
+            d = Driver(str(path))
+            with mock.patch.object(analyze, "MAX_FILE", 100), mock.patch("os.stat", return_value=small), \
+                    mock.patch("os.fstat", return_value=small):
+                analyze.read(d, None)
+        self.assertIsNone(d.hashes)
+        self.assertIn("not read", d.findings[0].title)
+
     @unittest.skipUnless(hasattr(os, "mkfifo"), "needs FIFOs")
     def test_fifo_is_not_opened(self):
         with tempfile.TemporaryDirectory() as t:
@@ -281,6 +293,13 @@ class Output(unittest.TestCase):
             self.assertNotIn(mark, out)
         self.assertIn("\\x1b]0;title\\x07\\u202egnp.sys", out)
         self.assertNotIn("\nHIGH     fake.sys", out)
+
+    def test_catalogue_errors_cannot_drive_the_terminal(self):
+        with tempfile.TemporaryDirectory() as t, mock.patch.object(lol, "cache_dir", lambda: Path(t)), \
+                mock.patch.object(lol, "download", side_effect=OSError("HTTP Error 502: \x1b]0;owned\x07")):
+            err = quiet_main(t, "--update")[2]
+        self.assertNotIn("\x1b", err)
+        self.assertIn("\\x1b]0;owned", err)
 
     def test_no_catalogue_is_not_reported_clean(self):
         d = Driver(r"C:\Windows\System32\drivers\x.sys", exists=True)

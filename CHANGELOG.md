@@ -10,7 +10,8 @@
   took 23 s. Overlapping sections are now merged and searched in place (0.19 s), and a 200 MB driver
   peaks at 200 MB instead of 400 MB.
 - Driver files over 512 MB are not read (reported at `low`, so a padded file is not silently skipped);
-  devices and FIFOs are not opened, so a folder holding a FIFO no longer hangs the scan.
+  devices and FIFOs are not opened, so a folder holding a FIFO no longer hangs the scan. The open file is
+  checked again and read only up to the limit, so a file swapped or grown after the check changes nothing.
 - The catalogue download was read whole: a 300 MB answer took 10.7 s and 7.4 GB of memory. Answers over
   128 MB are refused (0.16 s).
 - A damaged or tampered catalogue crashed the run with a traceback (a number among the tags or hashes, an
@@ -20,7 +21,7 @@
 - Terminal injection: a path, service name, signer, a driver's own version information (company,
   product) or catalogue text could carry escape sequences (retitle the terminal, clear the screen, hide
   a line with `ESC[8m`), a newline that forges a report line, or U+202E to reverse a file name. They are
-  now escaped in the report.
+  now escaped in the report, and in catalogue error messages, which can quote the server's answer.
 
 ### Detection
 - A certificate whose subject only says "Microsoft Windows" counted as Windows' own: a driver signed

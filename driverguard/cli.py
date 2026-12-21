@@ -152,9 +152,9 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
 
     try:
-        catalogue = lol.load(a.db, a.update, a.offline, log=lambda m: print(m, file=sys.stderr))
+        catalogue = lol.load(a.db, a.update, a.offline, log=lambda m: print(_clean(m), file=sys.stderr))
     except (OSError, ValueError) as e:
-        print(f"driver-guard: could not get the LOLDrivers catalogue: {e}", file=sys.stderr)
+        print(f"driver-guard: could not get the LOLDrivers catalogue: {_clean(str(e))}", file=sys.stderr)
         catalogue = None
     if catalogue is None:
         print("driver-guard: checking without LOLDrivers (signatures and locations only)", file=sys.stderr)

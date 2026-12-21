@@ -54,21 +54,32 @@ class Driver:
         return min((f.severity for f in self.findings), key=SEVERITIES.index, default="")
 
 
+def _not_read(d: Driver, mode: int, size: int) -> bool:
+    if not stat.S_ISREG(mode):
+        d.findings.append(Finding("info", "not a regular file, not read", confidence="confirmed"))
+    elif size > MAX_FILE:
+        d.findings.append(Finding("low", f"not read: {size / 2**20:.0f} MB, over the {MAX_FILE // 2**20} MB limit",
+                                  "not hashed or checked against LOLDrivers", "confirmed"))
+    else:
+        return False
+    d.exists = True
+    return True
+
+
 def read(d: Driver, catalogue: Catalogue | None) -> None:
     try:
         st = os.stat(d.path)
-        if not stat.S_ISREG(st.st_mode):
-            d.exists = True
-            d.findings.append(Finding("info", "not a regular file, not read", confidence="confirmed"))
+        if _not_read(d, st.st_mode, st.st_size):
             return
-        if st.st_size > MAX_FILE:
-            d.exists = True
-            d.findings.append(Finding("low", f"not read: {st.st_size / 2**20:.0f} MB, over the "
-                                      f"{MAX_FILE // 2**20} MB limit", "not hashed or checked against LOLDrivers",
-                                      "confirmed"))
+        # the file can be swapped or grow after the check: a FIFO must not block open(), and the read is bounded
+        fd = os.open(d.path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0))
+        with open(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if _not_read(d, st.st_mode, st.st_size):
+                return
+            data = f.read(MAX_FILE + 1)
+        if _not_read(d, st.st_mode, len(data)):
             return
-        with open(d.path, "rb") as f:
-            data = f.read()
     except OSError as e:
         d.exists = os.path.exists(d.path)
         if d.exists:
