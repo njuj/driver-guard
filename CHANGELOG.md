@@ -1,0 +1,65 @@
+# Changelog
+
+## 0.3.0
+
+### Security
+- Overlapping sections: the Authenticode hash hashed every section the table named, so a 4.8 MB driver
+  whose 20,000 sections all cover the file took 86 s. A section table that covers more bytes than the
+  file holds now gets no Authenticode hash (0.01 s); its file hashes are still matched.
+- The code search copied each executable section and searched it nine times: 96 sections over a 32 MB file
+  took 23 s. Overlapping sections are now merged and searched in place (0.19 s), and a 200 MB driver
+  peaks at 200 MB instead of 400 MB.
+- Driver files over 512 MB are not read (reported at `low`, so a padded file is not silently skipped);
+  devices and FIFOs are not opened, so a folder holding a FIFO no longer hangs the scan.
+- The catalogue download was read whole: a 300 MB answer took 10.7 s and 7.4 GB of memory. Answers over
+  128 MB are refused (0.16 s).
+- A damaged or tampered catalogue crashed the run with a traceback (a number among the tags or hashes, an
+  entry without an id, a file that is not a list); a cached index of the wrong shape did too. Bad entries
+  are now skipped and the others kept; a file that is not a catalogue, or lists no drivers, is reported
+  as an error and the run goes on without one.
+- Terminal injection: a path, service name, signer, a driver's own version information (company,
+  product) or catalogue text could carry escape sequences (retitle the terminal, clear the screen, hide
+  a line with `ESC[8m`), a newline that forges a report line, or U+202E to reverse a file name. They are
+  now escaped in the report.
+
+### Detection
+- A certificate whose subject only says "Microsoft Windows" counted as Windows' own: a driver signed
+  that way with a self-made certificate (status `UnknownError`) or altered after signing (`HashMismatch`)
+  lost its BYOVD finding. Windows' own now needs a signature Windows calls valid.
+- Imports behind the 64th import descriptor were never read, so a driver could hide
+  `IoCreateSymbolicLink` and `MmMapIoSpace` behind 64 harmless descriptors. Descriptors and entries now
+  share one budget of 16,384; a table past it is reported at `low` as not fully read.
+- Samples that LOLDrivers lists only by their SHA-1 Authenticode hash (6 of 2,417 samples, 5 drivers, in
+  the December 2026 catalogue) were never matched; the SHA-1 Authenticode hash is now computed in the
+  same pass.
+- With no catalogue (offline, or the download failed) the report ended with "no known vulnerable or
+  malicious drivers"; it now says it was not checked against LOLDrivers. A failed `--update` keeps the
+  cached catalogue instead of dropping it.
+- Every finding has a `confidence` (confirmed, suspicious, weak) and `evidence`: the hash and
+  LOLDrivers entry behind a match (and whether LOLDrivers verified it), the imports and code offsets
+  behind a BYOVD shape, Windows' signature verdict. A name-only match stays `low` and is `weak`.
+
+### Known limitations
+- The capability check is static: drivers that resolve kernel functions at run time or are packed show
+  none, and a flagged driver may still check its caller in code that is not followed.
+- LOLDrivers publishes no signature for its catalogue; the cached index is in the user's profile, where
+  any program running as that user can change it.
+- A catalogue answer under 128 MB is parsed in memory (126 MB of empty entries: 3.2 GB).
+- Without a catalogue, exit code `0` does not mean hashes were checked; the JSON `catalogue` says.
+- The location check goes by the path, not the folder's access list.
+- The FIFO test runs on Linux and macOS only.
+
+### Output
+- JSON `schema_version: 2`, additive only: `catalogue`, `authentihash_sha1`, `loldrivers.verified`,
+  `capabilities.evidence`, `capabilities.complete`, and `confidence` and `evidence` on each finding.
+- The report's last line without a catalogue: "nothing out of place; not checked against LOLDrivers
+  (no catalogue)".
+
+## 0.2.0
+
+- Find BYOVD drivers no catalogue lists yet: a device any program can open by name (no access list)
+  with physical memory mapping, process killing, cross-process memory or a CR0 write behind it.
+
+## 0.1.0
+
+- LOLDrivers by file and Authenticode hash, signatures, locations, hidden drivers.

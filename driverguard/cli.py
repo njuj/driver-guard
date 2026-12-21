@@ -7,12 +7,20 @@ import json
 import os
 import re
 import sys
+import unicodedata
 
 from . import __version__, analyze, lol, windows
 from .analyze import SEVERITIES, Driver
 
 COLOR = {"critical": "\033[1;97;41m", "high": "\033[1;91m", "medium": "\033[1;93m", "low": "\033[96m",
          "info": "\033[90m", "dim": "\033[90m", "bold": "\033[1m", "": ""}
+
+
+def _clean(text: str) -> str:
+    """Names from the system, a driver's version resource or the catalogue, with control characters and
+    bidi or invisible marks escaped: they cannot move the cursor, retitle the terminal or reverse a name."""
+    return "".join(ch.encode("unicode_escape").decode() if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp")
+                   else ch for ch in text)
 
 
 def _console_utf8():
@@ -37,16 +45,22 @@ def live() -> tuple[list[Driver], dict, bool]:
     return list(drivers.values()), windows.hardening(), loaded is not None
 
 
-def to_json(drivers, hard, extra) -> str:
+def to_json(drivers, hard, extra, catalogue=None) -> str:
     def one(d: Driver):
         return {"path": d.path, "service": d.service, "state": d.state or None, "running": d.running,
-                "exists": d.exists, "hashes": d.hashes, "authentihash": d.auth, "signature": d.sig,
+                "exists": d.exists, "hashes": d.hashes, "authentihash": d.auth, "authentihash_sha1": d.auth_sha1,
+                "signature": d.sig,
                 "loldrivers": {"id": d.match[0].id, "category": d.match[0].category, "how": d.match[1],
-                               "usecase": d.match[0].usecase, "link": d.match[0].link} if d.match else None,
+                               "usecase": d.match[0].usecase, "link": d.match[0].link,
+                               "verified": d.match[0].verified} if d.match else None,
                 "capabilities": {"can": sorted(d.caps.found), "open_device": d.caps.device and not d.caps.secure,
-                                 "pnp": d.caps.pnp, "byovd_shape": d.caps.byovd} if d.caps else None,
+                                 "pnp": d.caps.pnp, "byovd_shape": d.caps.byovd, "evidence": d.caps.evidence,
+                                 "complete": d.caps.complete} if d.caps else None,
                 "findings": [f.__dict__ for f in d.findings]}
-    return json.dumps({"tool": "driver-guard", "version": __version__, "hardening": hard,
+    return json.dumps({"tool": "driver-guard", "version": __version__, "schema_version": 2,
+                       "catalogue": {"entries": len(catalogue), "age_days": round(catalogue.age_days, 1)}
+                       if catalogue else None,
+                       "hardening": hard,
                        "system_findings": [f.__dict__ for f in extra], "drivers": [one(d) for d in drivers]},
                       indent=2)
 
@@ -81,21 +95,22 @@ def render(drivers, hard, extra, catalogue, admin, shown, color=True) -> str:
             state.append("running")
         elif d.service:
             state.append(f"stopped, start: {d.start.lower()}")
-        out.append(f" {c(sev)}{sev.upper():8}{r} {c('bold')}{d.filename}{r}  {c('dim')}{', '.join(state)}{r}")
-        out.append(f"          {d.path}")
+        out.append(f" {c(sev)}{sev.upper():8}{r} {c('bold')}{_clean(d.filename)}{r}  "
+                   f"{c('dim')}{_clean(', '.join(state))}{r}")
+        out.append(f"          {_clean(d.path)}")
         for f in d.findings:
             if SEVERITIES.index(f.severity) > shown:
                 continue
-            out.append(f"          {c(f.severity)}•{r} {f.title}")
+            out.append(f"          {c(f.severity)}•{r} {_clean(f.title)}")
             if f.detail:
-                out.append(f"            {c('dim')}{f.detail}{r}")
+                out.append(f"            {c('dim')}{_clean(f.detail)}{r}")
         if d.sig:
             who = re.search(r"CN=(\"[^\"]+\"|[^,]+)", d.sig.get("signer") or "")
             bits = [x for x in (d.sig.get("company"), d.sig.get("product"), d.sig.get("version")) if x]
             if who:
                 bits.append(f"signed by {who.group(1).strip(chr(34))}")
             if bits:
-                out.append(f"            {c('dim')}{' · '.join(bits)}{r}")
+                out.append(f"            {c('dim')}{_clean(' · '.join(bits))}{r}")
         out.append("")
     for f in extra:
         if SEVERITIES.index(f.severity) <= shown:
@@ -105,7 +120,9 @@ def render(drivers, hard, extra, catalogue, admin, shown, color=True) -> str:
         out.append("")
     counts = {s: sum(d.worst == s for d in drivers) for s in SEVERITIES[:4]}
     if not any(counts.values()):
-        out.append(f" {c('bold')}no known vulnerable or malicious drivers, nothing out of place{r}")
+        verdict = ("no known vulnerable or malicious drivers, nothing out of place" if catalogue else
+                   "nothing out of place; not checked against LOLDrivers (no catalogue)")
+        out.append(f" {c('bold')}{verdict}{r}")
     else:
         out.append(" " + "  ".join(f"{c(s)}{n} {s}{r}" for s, n in counts.items() if n))
         if any(d.match for d in drivers):
@@ -159,7 +176,7 @@ def main(argv=None) -> int:
     extra = analyze.hardening(hard)
 
     if a.json:
-        print(to_json(drivers, hard, extra))
+        print(to_json(drivers, hard, extra, catalogue))
     else:
         shown = SEVERITIES.index("info" if a.all else "low")
         print(render(drivers, hard, extra, catalogue, admin, shown, color=not a.no_color and sys.stdout.isatty()))

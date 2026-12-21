@@ -1,0 +1,293 @@
+"""Forged drivers, damaged catalogues and hostile names: what driver-guard must survive without
+running long, crashing, missing a driver or printing something it should not.
+
+Every driver image here is built in memory by drvbuild and never loaded; the catalogue server is a
+local socket."""
+
+import contextlib
+import http.server
+import io
+import json
+import os
+import struct
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from driverguard import analyze, caps, cli, lol, pe  # noqa: E402
+from driverguard.analyze import Driver  # noqa: E402
+from drvbuild import make_driver  # noqa: E402
+from test_driverguard import fake_catalogue  # noqa: E402
+
+OPEN_DEVICE = ["IoCreateDevice", "IoCreateSymbolicLink"]
+
+
+def overlapping_sections(n: int, size: int, executable=True) -> bytes:
+    """A driver whose section table holds n sections, all covering the same `size` bytes of the file."""
+    base = make_driver(OPEN_DEVICE + ["MmMapIoSpace"])
+    lfanew = struct.unpack_from("<I", base, 0x3C)[0]
+    table = lfanew + 24 + struct.unpack_from("<H", base, lfanew + 20)[0]
+    head = -(-(table + 40 * n) // 0x200) * 0x200
+    one = struct.pack("<8sIIIIIIHHI", b".text", size, 0x1000, size, head, 0, 0, 0, 0,
+                      0x60000020 if executable else 0x40000040)
+    data = bytearray(base[:table] + one * n)
+    data += bytes(head - len(data) + size)
+    struct.pack_into("<H", data, lfanew + 6, n)
+    struct.pack_into("<I", data, lfanew + 24 + 60, head)                    # SizeOfHeaders
+    return bytes(data)
+
+
+def import_table(descriptors: int, entries: int, then: list[str] | None = None) -> bytes:
+    """An x64 image whose import directory has `descriptors` descriptors sharing one table of `entries`
+    harmless imports, then (optionally) one more descriptor importing `then`."""
+    rva = 0x1000
+    count = descriptors + (1 if then else 0)
+    hint = 20 * (count + 1)
+    dll = hint + 20
+    table = dll + 16
+    shared = struct.pack("<Q", rva + hint) * entries + bytes(8)
+    last = table + len(shared)
+    names_at = last + 8 * (len(then or []) + 1)
+    names, thunks = b"", b""
+    for name in then or []:
+        thunks += struct.pack("<Q", rva + names_at + len(names))
+        names += b"\0\0" + name.encode() + b"\0\0"
+    own = struct.pack("<IIIII", rva + last, 0, 0, rva + dll, rva + last) if then else b""
+    idata = (struct.pack("<IIIII", rva + table, 0, 0, rva + dll, rva + table) * descriptors + own + bytes(20) +
+             b"\0\0ExAllocatePool2\0".ljust(20, b"\0") + b"ntoskrnl.exe".ljust(16, b"\0") + shared +
+             (thunks + bytes(8) + names if then else b""))
+    idata += bytes(-len(idata) % 0x200)
+    dos = b"MZ" + bytes(58) + struct.pack("<I", 0x40)
+    coff = b"PE\0\0" + struct.pack("<HHIIIHH", 0x8664, 1, 0, 0, 0, 240, 0x22)
+    dirs = bytearray(16 * 8)
+    struct.pack_into("<II", dirs, 8, rva, hint)
+    opt = struct.pack("<HBBIIIIIQIIHHHHHHIIIIHHQQQQII", 0x20B, 14, 0, 0, len(idata), 0, rva, rva, 0x140000000,
+                      0x1000, 0x200, 10, 0, 10, 0, 10, 0, 0, rva + len(idata), 0x400, 0, 1, 0x160, 0x40000, 0x1000,
+                      0x100000, 0x1000, 0, 16) + bytes(dirs)
+    sec = struct.pack("<8sIIIIIIHHI", b".idata", len(idata), rva, len(idata), 0x400, 0, 0, 0, 0, 0xC0000040)
+    return (dos + coff + opt + sec).ljust(0x400, b"\0") + idata
+
+
+def judged_file(data: bytes, catalogue=None, sig=None, name="iotool.sys") -> Driver:
+    with tempfile.TemporaryDirectory() as t:
+        path = Path(t) / name
+        path.write_bytes(data)
+        d = Driver(str(path), service="iotool", state="Running")
+        analyze.read(d, catalogue)
+    d.path = r"C:\Windows\System32\drivers" + "\\" + name
+    d.sig = sig
+    analyze.judge(d, catalogue)
+    return d
+
+
+def quiet_main(*args):
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = cli.main(list(args))
+    return code, out.getvalue(), err.getvalue()
+
+
+class ForgedImages(unittest.TestCase):
+    def test_overlapping_sections_are_not_hashed_again(self):
+        data = overlapping_sections(2000, 64 * 1024)
+        with self.assertRaises(pe.PEError):
+            pe.authentihash(data)
+
+    def test_one_pass_gives_both_authenticode_hashes(self):
+        data = make_driver(OPEN_DEVICE)
+        both = pe.authentihashes(data)
+        self.assertEqual(both, {"sha256": pe.authentihash(data), "sha1": pe.authentihash(data, "sha1")})
+
+    def test_overlapping_code_sections_are_searched_once(self):
+        data = overlapping_sections(96, 16 * 2**20)
+        start = time.perf_counter()
+        caps.capabilities(data)
+        self.assertLess(time.perf_counter() - start, 2)          # 96 separate searches took about 10 s
+
+    def test_imports_after_many_descriptors_are_still_read(self):
+        c = caps.capabilities(import_table(64, 1, OPEN_DEVICE + ["MmMapIoSpace"]))
+        self.assertTrue(c.byovd)
+        self.assertTrue(c.complete)
+
+    def test_import_table_past_the_budget_is_marked_incomplete(self):
+        c = caps.capabilities(import_table(1, caps.MAX_THUNKS + 10))
+        self.assertFalse(c.complete)
+        d = judged_file(import_table(1, caps.MAX_THUNKS + 10))
+        self.assertIn("not fully read", d.findings[0].title)
+
+    def test_capabilities_carry_their_evidence(self):
+        c = caps.capabilities(make_driver(OPEN_DEVICE + ["MmMapIoSpace"], b"\x0f\x22\xc0\xc3"))
+        self.assertIn("imports MmMapIoSpace", c.evidence)
+        self.assertIn("imports IoCreateSymbolicLink", c.evidence)
+        self.assertIn("mov cr0 in code at file offset 0x400", c.evidence)
+
+
+class Files(unittest.TestCase):
+    def test_file_larger_than_any_driver_is_not_read(self):
+        with mock.patch.object(analyze, "MAX_FILE", 100):
+            d = judged_file(make_driver(OPEN_DEVICE + ["MmMapIoSpace"]))
+        self.assertIsNone(d.hashes)
+        self.assertIn("not read", d.findings[0].title)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs FIFOs")
+    def test_fifo_is_not_opened(self):
+        with tempfile.TemporaryDirectory() as t:
+            fifo = Path(t) / "pipe"
+            os.mkfifo(fifo)
+            drivers = analyze.scan_files([t])
+            done = threading.Thread(target=analyze.run, args=(drivers, None, None), daemon=True)
+            done.start()
+            done.join(5)
+            self.assertFalse(done.is_alive(), "blocked opening a FIFO")
+            self.assertIn("not a regular file", drivers[0].findings[0].title)
+
+
+class Signatures(unittest.TestCase):
+    def test_microsoft_name_on_an_untrusted_certificate_hides_nothing(self):
+        data = make_driver(OPEN_DEVICE + ["MmMapIoSpace"])
+        for status in ("UnknownError", "NotTrusted", "HashMismatch"):
+            d = judged_file(data, sig={"status": status, "signer": "CN=Microsoft Windows, O=Microsoft Corporation"})
+            self.assertTrue(any(f.title.startswith("BYOVD candidate") for f in d.findings), status)
+        own = judged_file(data, sig={"status": "Valid", "signer": "CN=Microsoft Windows, O=Microsoft Corporation"})
+        self.assertEqual(own.findings, [])
+
+
+class Catalogues(unittest.TestCase):
+    def test_damaged_entries_are_skipped_not_fatal(self):
+        cat = fake_catalogue(md5="b" * 32) + [
+            {"Id": "num-tag", "Tags": [1, None, "fine.sys"], "Commands": "text",
+             "KnownVulnerableSamples": [{"SHA256": 5, "MD5": ["x"]}, "sample", {"Authentihash": ["y"]}]},
+            {"Tags": ["no-id.sys"]}, "not an entry", {"Id": 7}]
+        c = lol.Catalogue(lol.build_index(cat))
+        self.assertEqual(sorted(c.entries), ["aaaa-mal", "bbbb-vuln", "num-tag"])
+        self.assertEqual(c.by_hash({"md5": "b" * 32, "sha1": "", "sha256": ""}, None)[0].id, "bbbb-vuln")
+        self.assertEqual(c.by_name("fine.sys").id, "num-tag")
+
+    def test_text_that_is_not_a_catalogue_is_an_error_message(self):
+        with tempfile.TemporaryDirectory() as t:
+            sample = Path(t) / "a.sys"
+            sample.write_bytes(b"x")
+            for content in ({"a": 1}, [], [{"Tags": ["a.sys"]}], "text"):
+                db = Path(t) / "drivers.json"
+                db.write_text(json.dumps(content))
+                code, out, err = quiet_main(str(sample), "--db", str(db), "--json")
+                self.assertIn("could not get the LOLDrivers catalogue", err, content)
+                self.assertIsNone(json.loads(out)["catalogue"])
+
+    def test_wrong_shaped_cached_index_is_not_used(self):
+        with tempfile.TemporaryDirectory() as t, mock.patch.object(lol, "cache_dir", lambda: Path(t)):
+            for index in ({"entries": {"x": {"category": "m", "bogus": 1}}, "hashes": {}, "names": {}},
+                          {"entries": {}, "hashes": {}, "names": {}}, ["list"], {"entries": "x"}):
+                (Path(t) / "loldrivers-index.json").write_text(json.dumps(index))
+                self.assertIsNone(lol.load(offline=True), index)
+
+    def test_wrong_typed_index_values_are_no_match(self):
+        index = lol.build_index(fake_catalogue())
+        index["hashes"]["f" * 64] = ["bbbb-vuln"]
+        index["names"]["x.sys"] = {"id": 1}
+        c = lol.Catalogue(index)
+        self.assertIsNone(c.by_hash({"md5": "", "sha1": "", "sha256": "f" * 64}, None))
+        self.assertIsNone(c.by_name("x.sys"))
+
+    def test_failed_update_keeps_the_cached_catalogue(self):
+        with tempfile.TemporaryDirectory() as t, mock.patch.object(lol, "cache_dir", lambda: Path(t)), \
+                mock.patch.object(lol, "download", side_effect=OSError("network down")):
+            (Path(t) / "loldrivers-index.json").write_text(json.dumps(lol.build_index(fake_catalogue())))
+            notes = []
+            self.assertEqual(len(lol.load(update=True, log=notes.append)), 2)
+            self.assertIn("using the cached one", notes[-1])
+
+    def test_oversized_download_is_refused(self):
+        body = json.dumps(fake_catalogue()).encode()
+
+        class Server(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Server)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with mock.patch.object(lol, "URL", f"http://127.0.0.1:{srv.server_address[1]}/drivers.json"):
+                self.assertEqual(len(lol.download()), 2)
+                with mock.patch.object(lol, "MAX_DOWNLOAD", len(body) - 1), self.assertRaises(ValueError):
+                    lol.download()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_sample_listed_by_sha1_authenticode_hash_only(self):
+        data = make_driver(OPEN_DEVICE + ["ZwTerminateProcess"])
+        cat = lol.Catalogue(lol.build_index([{"Id": "x", "Category": "vulnerable driver", "Tags": ["k.sys"],
+                                              "KnownVulnerableSamples": [
+                                                  {"Authentihash": {"SHA1": pe.authentihash(data, "sha1")}}]}]))
+        d = judged_file(data, cat, name="k.sys")
+        self.assertIn("Authenticode-hash match", d.match[1])
+
+
+class Evidence(unittest.TestCase):
+    def test_how_sure_each_finding_is(self):
+        data = make_driver(OPEN_DEVICE + ["MmMapIoSpace"])
+        md5 = lol.Catalogue(lol.build_index(fake_catalogue(md5=pe.file_hashes(data)["md5"])))
+        hit = judged_file(data, md5, name="oldtool.sys").findings[0]
+        self.assertEqual(hit.confidence, "confirmed")
+        self.assertEqual(hit.evidence, ["MD5 match with LOLDrivers bbbb-vuln"])
+        sha = lol.Catalogue(lol.build_index(fake_catalogue(mal=pe.file_hashes(data)["sha256"])))
+        self.assertEqual(judged_file(data, sha).findings[0].confidence, "confirmed")
+        shape = judged_file(data, lol.Catalogue(lol.build_index(fake_catalogue())), name="oldtool.sys").findings[0]
+        self.assertEqual(shape.confidence, "suspicious")
+        self.assertIn("imports MmMapIoSpace", shape.evidence)
+        self.assertIn("file name listed in LOLDrivers bbbb-vuln", shape.evidence)
+        name_only = judged_file(make_driver(["IoCreateDevice"]), lol.Catalogue(lol.build_index(fake_catalogue())),
+                                name="oldtool.sys").findings[0]
+        self.assertEqual((name_only.severity, name_only.confidence), ("low", "weak"))
+
+    def test_json_reports_schema_catalogue_and_evidence(self):
+        data = make_driver(OPEN_DEVICE + ["MmMapIoSpace"])
+        with tempfile.TemporaryDirectory() as t:
+            sample = Path(t) / "iotool.sys"
+            sample.write_bytes(data)
+            db = Path(t) / "drivers.json"
+            db.write_text(json.dumps(fake_catalogue()))
+            report = json.loads(quiet_main(str(sample), "--db", str(db), "--json")[1])
+        self.assertEqual(report["schema_version"], 2)
+        self.assertEqual(report["catalogue"]["entries"], 2)
+        drv = report["drivers"][0]
+        self.assertEqual(drv["authentihash_sha1"], pe.authentihash(data, "sha1"))
+        self.assertTrue(drv["capabilities"]["complete"])
+        self.assertIn("imports MmMapIoSpace", drv["capabilities"]["evidence"])
+        self.assertTrue(all("confidence" in f and "evidence" in f for f in drv["findings"]))
+
+
+class Output(unittest.TestCase):
+    def test_names_cannot_drive_the_terminal(self):
+        d = Driver("C:\\drv\\a\x1b]0;title\x07\u202egnp.sys", service="svc\x1b[8m", state="Running", exists=True,
+                   sig={"status": "Valid", "signer": "CN=Vendor\x1b[2J", "company": "Acme\nHIGH     fake.sys",
+                        "product": "\u200bP"})
+        d.findings.append(analyze.Finding("low", "known vulnerable driver: \x1b[31mkill", "see\u2028here"))
+        out = cli.render([d], {}, [], None, True, 4, color=False)
+        self.assertFalse([ch for ch in out if ch != "\n" and (ord(ch) < 32 or 0x7F <= ord(ch) < 0xA0)])
+        for mark in "\u202e\u200b\u2028":
+            self.assertNotIn(mark, out)
+        self.assertIn("\\x1b]0;title\\x07\\u202egnp.sys", out)
+        self.assertNotIn("\nHIGH     fake.sys", out)
+
+    def test_no_catalogue_is_not_reported_clean(self):
+        d = Driver(r"C:\Windows\System32\drivers\x.sys", exists=True)
+        out = cli.render([d], {}, [], None, True, 3, color=False)
+        self.assertNotIn("no known vulnerable", out)
+        self.assertIn("not checked against LOLDrivers", out)
+
+
+if __name__ == "__main__":
+    unittest.main()
