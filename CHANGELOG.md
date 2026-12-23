@@ -3,6 +3,9 @@
 ## Unreleased
 
 ### Security
+- Terminal output also escapes lone surrogates (a Windows path may hold one; it printed as `?`) and code points
+  unassigned in the running Python's Unicode (category Cn, for example U+2065), which a newer Unicode may make
+  format characters. Private-use characters stay as they are. JSON output already escaped both.
 - A driver service whose path named a share (`\\host\share\x.sys`) was opened, hashed and sent to
   PowerShell for its signature, which logs the account running driver-guard (usually an administrator) in to
   that host over SMB. Setting a service's path needs administrator rights or a service whose access list

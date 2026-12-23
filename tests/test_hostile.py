@@ -294,6 +294,15 @@ class Output(unittest.TestCase):
         self.assertIn("\\x1b]0;title\\x07\\u202egnp.sys", out)
         self.assertNotIn("\nHIGH     fake.sys", out)
 
+    def test_unassigned_and_surrogate_code_points_are_escaped(self):
+        # U+0378 and U+2065 are unassigned (Cn) in Unicode 15-17 (Python 3.12-3.15): a newer Unicode may make them
+        # format characters; a lone surrogate would print as "?"; U+E000 is private use (Co) and stays
+        self.assertEqual(cli._clean("a\u0378b\u2065c\ud800d\ue000e"), "a\\u0378b\\u2065c\\ud800d\ue000e")
+        d = Driver("C:\\drv\\x\u2065\ud800.sys", service="s", state="Running", exists=True, sig={"status": "Valid"})
+        d.findings.append(analyze.Finding("low", "t", "d"))
+        out = cli.render([d], {}, [], None, True, 4, color=False)
+        self.assertIn("x\\u2065\\ud800.sys", out)
+
     def test_catalogue_errors_cannot_drive_the_terminal(self):
         with tempfile.TemporaryDirectory() as t, mock.patch.object(lol, "cache_dir", lambda: Path(t)), \
                 mock.patch.object(lol, "download", side_effect=OSError("HTTP Error 502: \x1b]0;owned\x07")):

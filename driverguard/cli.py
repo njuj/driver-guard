@@ -15,12 +15,15 @@ from .analyze import SEVERITIES, Driver
 COLOR = {"critical": "\033[1;97;41m", "high": "\033[1;91m", "medium": "\033[1;93m", "low": "\033[96m",
          "info": "\033[90m", "dim": "\033[90m", "bold": "\033[1m", "": ""}
 
+# Cs: a lone surrogate (a Windows path may hold one) would print as "?"; Cn: unassigned in this Python's Unicode,
+# and a newer Unicode may make it a format character the terminal honours. Private use (Co) stays as it is.
+_UNSAFE = frozenset(("Cc", "Cf", "Zl", "Zp", "Cs", "Cn"))
+
 
 def _clean(text: str) -> str:
     """Names from the system, a driver's version resource or the catalogue, with control characters and
     bidi or invisible marks escaped: they cannot move the cursor, retitle the terminal or reverse a name."""
-    return "".join(ch.encode("unicode_escape").decode() if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp")
-                   else ch for ch in text)
+    return "".join(ch.encode("unicode_escape").decode() if unicodedata.category(ch) in _UNSAFE else ch for ch in text)
 
 
 def _console_utf8():
