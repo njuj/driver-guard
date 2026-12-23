@@ -165,6 +165,21 @@ class Files(unittest.TestCase):
         self.assertIsNone(d.hashes)
         self.assertIn("not read", d.findings[0].title)
 
+    def test_a_file_that_cannot_be_read_is_shown(self):
+        # before: an `info` finding, hidden without --all, so the report did not say the file was never checked
+        real = os.open
+
+        def refuse(path, *a, **k):
+            if str(path).endswith(".sys"):
+                raise PermissionError(13, "Permission denied")
+            return real(path, *a, **k)
+        with mock.patch.object(analyze.os, "open", side_effect=refuse):
+            d = judged_file(make_driver(OPEN_DEVICE))
+        self.assertIsNone(d.hashes)
+        f = next(f for f in d.findings if f.title == "could not read the file")
+        self.assertEqual(f.severity, "low")
+        self.assertIn("not hashed or checked against LOLDrivers", f.detail)
+
     def test_reading_a_small_driver_does_not_reserve_the_whole_limit(self):
         # before: f.read(MAX_FILE + 1) made Python allocate 512 MB for every driver, whatever its size
         import tracemalloc

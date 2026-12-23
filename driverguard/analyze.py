@@ -89,7 +89,8 @@ def read(d: Driver, catalogue: Catalogue | None) -> None:
     except OSError as e:
         d.exists = os.path.exists(d.path)
         if d.exists:
-            d.findings.append(Finding("info", "could not read the file", str(e), "confirmed"))
+            d.findings.append(Finding("low", "could not read the file",               # shown: nothing was checked
+                                      f"{e}; not hashed or checked against LOLDrivers", "confirmed"))
         return
     d.exists = True
     d.hashes = pe.file_hashes(data)
