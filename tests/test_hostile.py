@@ -203,6 +203,26 @@ class Files(unittest.TestCase):
         self.assertEqual(f.severity, "low")
         self.assertIn("not hashed or checked against LOLDrivers", f.detail)
 
+    @unittest.skipUnless(sys.platform == "win32", "named pipes in the Windows device namespace")
+    def test_a_device_path_is_not_even_stated(self):
+        # e1-terminal review: os.stat opens the path on Windows, so naming \\.\pipe\x made driver-guard connect to
+        # whoever serves that pipe. A local pipe of this test, nonblocking: ConnectNamedPipe says whether a client came
+        import ctypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateNamedPipeW.restype = ctypes.c_void_p
+        name = rf"\\.\pipe\driver-guard-test-{os.getpid()}"
+        h = k.CreateNamedPipeW(name, 3, 1, 1, 512, 512, 0, None)    # duplex; PIPE_NOWAIT; one instance
+        self.assertNotIn(h, (None, ctypes.c_void_p(-1).value), ctypes.get_last_error())
+        try:
+            for path in (name, name.replace("\\", "/")):
+                with self.subTest(path):
+                    code, out, err = quiet_main("--offline", "--no-color", "--all", path)
+                    self.assertIn("not a regular file, not read", out)
+                    k.ConnectNamedPipe(ctypes.c_void_p(h), None)
+                    self.assertEqual(ctypes.get_last_error(), 536, "a client connected")   # ERROR_PIPE_LISTENING
+        finally:
+            k.CloseHandle(ctypes.c_void_p(h))
+
     def test_reading_a_small_driver_does_not_reserve_the_whole_limit(self):
         # before: f.read(MAX_FILE + 1) made Python allocate 512 MB for every driver, whatever its size
         import tracemalloc

@@ -56,6 +56,13 @@ class Driver:
         return min((f.severity for f in self.findings), key=SEVERITIES.index, default="")
 
 
+def device_path(path: str) -> bool:
+    """A path in the device namespace (\\\\.\\..., \\\\?\\ or \\??\\ not followed by a drive letter): not a file. Even
+    os.stat opens it on Windows, which for \\\\.\\pipe\\x connects to the pipe's server, so it is never touched."""
+    p = path.replace("/", "\\")
+    return p.startswith("\\\\.\\") or bool(re.match(r"(\\\\\?|\\\?\?)\\(?![A-Za-z]:\\)", p))
+
+
 def _not_read(d: Driver, mode: int, size: int) -> bool:
     if not stat.S_ISREG(mode):
         # a driver path naming a device, pipe or folder is odd, and nothing about it was checked: shown, not hidden
@@ -72,6 +79,9 @@ def _not_read(d: Driver, mode: int, size: int) -> bool:
 
 def read(d: Driver, catalogue: Catalogue | None) -> None:
     if d.remote:
+        return
+    if device_path(d.path):
+        _not_read(d, 0, 0)                               # mode 0: not a regular file, without asking the device
         return
     try:
         st = os.stat(d.path)
@@ -221,7 +231,7 @@ def hardening(h: dict) -> list[Finding]:
 def scan_files(paths: list[str]) -> list[Driver]:
     out = []
     for p in paths:
-        if os.path.isdir(p):
+        if not device_path(p) and os.path.isdir(p):
             for root, _, files in os.walk(p):
                 out += [Driver(os.path.join(root, n)) for n in sorted(files)
                         if n.lower().endswith((".sys", ".bin", ".dat", ".tmp")) or "." not in n]

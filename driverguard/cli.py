@@ -181,7 +181,7 @@ def _main(argv=None) -> int:
         print("driver-guard: checking without LOLDrivers (signatures and locations only)", file=sys.stderr)
 
     if a.paths:
-        missing = [p for p in a.paths if not os.path.exists(p)]
+        missing = [p for p in a.paths if not analyze.device_path(p) and not os.path.exists(p)]
         if missing:
             print(f"driver-guard: not found: {', '.join(missing)}", file=sys.stderr)
             return 2
@@ -191,7 +191,8 @@ def _main(argv=None) -> int:
         return 2
     else:
         drivers, hard, admin = live()
-    sigs = windows.signatures([d.path for d in drivers if not d.remote and os.path.exists(d.path)]) \
+    sigs = windows.signatures([d.path for d in drivers
+                               if not d.remote and not analyze.device_path(d.path) and os.path.exists(d.path)]) \
         if sys.platform == "win32" else None
     analyze.run(drivers, catalogue, sigs)
     extra = analyze.hardening(hard)
