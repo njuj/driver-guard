@@ -218,10 +218,27 @@ class Files(unittest.TestCase):
                 with self.subTest(path):
                     code, out, err = quiet_main("--offline", "--no-color", "--all", path)
                     self.assertIn("not a regular file, not read", out)
+                    self.assertNotIn("without a .sys extension", out)         # e1 I9: a pipe has no file name
                     k.ConnectNamedPipe(ctypes.c_void_p(h), None)
                     self.assertEqual(ctypes.get_last_error(), 536, "a client connected")   # ERROR_PIPE_LISTENING
         finally:
             k.CloseHandle(ctypes.c_void_p(h))
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows path forms")
+    def test_a_drive_path_behind_a_device_prefix_is_still_read(self):
+        # e1 L3 on unit 12: \\.\C:\...\x.sys and \\?\C:\... name files (windows.on_network says so too); unit 12
+        # took them for devices and did not read them
+        with tempfile.TemporaryDirectory() as t:
+            path = Path(t, "a.sys")
+            path.write_bytes(make_driver(OPEN_DEVICE))
+            for prefix in ("\\\\.\\", "\\\\?\\"):
+                with self.subTest(prefix):
+                    self.assertFalse(analyze.device_path(prefix + str(path.resolve())))
+                    d = Driver(prefix + str(path.resolve()))
+                    analyze.read(d, None)
+                    self.assertIsNotNone(d.hashes)
+        for raw in ("\\\\.\\pipe\\x", "//./pipe/x", "\\\\.\\C:", "\\\\?\\GLOBALROOT\\x", "\\??\\pipe\\x"):
+            self.assertTrue(analyze.device_path(raw), raw)
 
     def test_reading_a_small_driver_does_not_reserve_the_whole_limit(self):
         # before: f.read(MAX_FILE + 1) made Python allocate 512 MB for every driver, whatever its size

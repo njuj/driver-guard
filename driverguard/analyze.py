@@ -57,10 +57,10 @@ class Driver:
 
 
 def device_path(path: str) -> bool:
-    """A path in the device namespace (\\\\.\\..., \\\\?\\ or \\??\\ not followed by a drive letter): not a file. Even
+    """A path in the device namespace (\\\\.\\, \\\\?\\ or \\??\\ not followed by a drive letter): not a file. Even
     os.stat opens it on Windows, which for \\\\.\\pipe\\x connects to the pipe's server, so it is never touched."""
     p = path.replace("/", "\\")
-    return p.startswith("\\\\.\\") or bool(re.match(r"(\\\\\?|\\\?\?)\\(?![A-Za-z]:\\)", p))
+    return bool(re.match(r"(\\\\[?.]|\\\?\?)\\(?![A-Za-z]:\\)", p))      # \\.\C:\x.sys is a file, as in on_network
 
 
 def _not_read(d: Driver, mode: int, size: int) -> bool:
@@ -201,7 +201,9 @@ def judge(d: Driver, catalogue: Catalogue | None) -> None:
                              "or the driver store", "suspicious",
                              ["judged by the path; the folder's access list is not read"]))
         stem, _, ext = d.filename.rpartition(".")
-        if ext.lower() not in ("sys", "dll"):
+        if device_path(d.path):
+            pass                                         # a pipe or device: its name is not a file name
+        elif ext.lower() not in ("sys", "dll"):
             f.append(Finding("low", f"driver file without a .sys extension (.{ext or 'none'})", confidence="weak"))
         elif re.fullmatch(r"[0-9a-f]{8,}", stem.lower()):
             f.append(Finding("low", "random-looking file name", confidence="weak"))

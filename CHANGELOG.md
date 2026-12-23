@@ -15,8 +15,8 @@
   `--all`, so the report showed the driver with no word that it was never checked.
 - A driver path that names something other than a regular file (a folder, a device, a pipe) is now `low` too,
   "not a regular file, not read ... not hashed or checked against LOLDrivers", for the same reason; it was `info`.
-  A device-namespace path (`\\.\...`, `//./...`, `\\?\` or `\??\` not followed by a drive letter, such as a pipe) is
-  recognised by its form and not even stat'ed: on Windows `os.stat` opens the path, which for `\\.\pipe\x` connected
+  A device-namespace path (`\\.\`, `//./`, `\\?\` or `\??\` not followed by a drive letter, such as a pipe; `\\.\C:\...`
+  and `\\?\C:\...` are files and are read) is recognised by its form, gets no file-name findings, and is not even stat'ed: on Windows `os.stat` opens the path, which for `\\.\pipe\x` connected
   to the pipe's server (e1-terminal). Any other path is stat'ed first (which on Windows opens a handle briefly)
   and read only when it is a regular file.
 - An import table that points outside the file's data (its directory, a descriptor's thunks or a name) is now
