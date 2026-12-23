@@ -29,7 +29,7 @@ class Driver:
     path: str
     service: str = ""
     display: str = ""
-    state: str = ""                 # Running | Stopped | "" (a file given on the command line)
+    state: str = ""                 # Running | Stopped | Unknown (registry only) | "" (a file given on the command line)
     start: str = ""
     loaded: bool = False            # in the kernel's module list (administrator only)
     remote: bool = False            # the system names a share or device path: never opened (no SMB login to it)

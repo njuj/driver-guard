@@ -3,6 +3,11 @@
 ## Unreleased
 
 ### Security
+- Driver services that Windows' service list (WMI `Win32_SystemDriver`) does not show a standard user are now
+  read from the registry and checked, with state `Unknown`. On one Windows 11 machine WMI listed 446 of 450
+  driver services: two whose access list refuses the user, the file-system recognizer and one third-party kernel
+  driver were left out, and a driver registered that way was never checked. The README said every registered
+  service was.
 - Terminal output also escapes lone surrogates (a Windows path may hold one; it printed as `?`) and code points
   unassigned in the running Python's Unicode (category Cn, for example U+2065), which a newer Unicode may make
   format characters. Private-use characters stay as they are. JSON output already escaped both.

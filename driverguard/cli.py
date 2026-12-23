@@ -38,7 +38,8 @@ def _console_utf8():
 
 def live() -> tuple[list[Driver], dict, bool]:
     drivers = {}
-    for s in windows.services():
+    services = windows.services()
+    for s in services + windows.registry_drivers({s.name.lower() for s in services}):
         if s.path:
             drivers.setdefault(s.path.lower(), Driver(s.path, s.name, s.display, s.state, s.start))
     loaded = windows.loaded_modules()
@@ -99,7 +100,7 @@ def render(drivers, hard, extra, catalogue, admin, shown, color=True) -> str:
         if d.running:
             state.append("running")
         elif d.service:
-            state.append(f"stopped, start: {d.start.lower()}")
+            state.append(f"{'state unknown' if d.state == 'Unknown' else 'stopped'}, start: {d.start.lower()}")
         out.append(f" {c(sev)}{sev.upper():8}{r} {c('bold')}{_clean(d.filename)}{r}  "
                    f"{c('dim')}{_clean(', '.join(state))}{r}")
         out.append(f"          {_clean(d.path)}")

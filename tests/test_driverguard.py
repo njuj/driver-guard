@@ -259,6 +259,10 @@ class WindowsTest(unittest.TestCase):
 
     def test_live_inventory(self):
         svcs = windows.services()
+        # the registry, read straight: every driver service key this user can open
+        everything = {s.name.lower() for s in windows.registry_drivers(set())}
+        self.assertGreater(len(everything), 50)
+        self.assertIn("tcpip", everything)
         self.assertGreater(len(svcs), 50)
         self.assertTrue(any(s.name.lower() == "tcpip" and s.state == "Running" for s in svcs))
         sig = windows.signatures([str(SYSDRV / "tcpip.sys")])

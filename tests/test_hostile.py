@@ -364,11 +364,39 @@ class NetworkPaths(unittest.TestCase):
                          [("medium", "driver file on a network share or device path: not opened")])
         self.assertFalse(d.exists)
 
+    def test_driver_services_wmi_does_not_list_come_from_the_registry(self):
+        # on one Windows 11 machine WMI listed 446 of 450 driver services to a standard user: two whose access list
+        # refused that user, and two more; they are taken from the registry, with their state unknown
+        entries = [("Known", {"Type": 1, "ImagePath": r"\SystemRoot\System32\drivers\known.sys"}),
+                   ("Hidden", {"Type": 1, "Start": 4, "ImagePath": r"\??\C:\Games\AC\hidden.sys", "DisplayName": "H"}),
+                   ("NoImage", {"Type": 2, "Start": 3}),
+                   ("AppSvc", {"Type": 16, "ImagePath": r"C:\x\svc.exe"}), ("NoType", {})]
+        got = windows.registry_drivers({"known"}, entries)
+        self.assertEqual([(s.name, s.state, s.start, s.path) for s in got],
+                         [("Hidden", "Unknown", "Disabled", r"C:\Games\AC\hidden.sys"),
+                          ("NoImage", "Unknown", "Manual", windows.SYSROOT + r"\System32\drivers\NoImage.sys")])
+        svc = windows.Service("Known", "Known", "Running", "System", r"C:\k.sys", r"C:\k.sys")
+        with tempfile.TemporaryDirectory() as t, \
+                mock.patch.object(windows, "services", return_value=[svc]), \
+                mock.patch.object(windows, "_registry_services", return_value=iter(entries)), \
+                mock.patch.object(windows, "loaded_modules", return_value=None), \
+                mock.patch.object(windows, "hardening", return_value={}), \
+                mock.patch.object(windows, "signatures", return_value={}), \
+                mock.patch.object(sys, "platform", "win32"):
+            db = Path(t) / "drivers.json"
+            db.write_text(json.dumps(fake_catalogue(md5="0" * 32)))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                cli.main(["--db", str(db), "--json"])
+        listed = {d["service"]: d["state"] for d in json.loads(out.getvalue())["drivers"]}
+        self.assertEqual(listed, {"Known": "Running", "Hidden": "Unknown", "NoImage": "Unknown"})
+
     def test_live_scan_never_touches_the_share(self):
         sent = []
         svc = windows.Service("evil", "Evil", "Running", "System", self.SHARE, self.SHARE)
         with tempfile.TemporaryDirectory() as t, \
                 mock.patch.object(windows, "services", return_value=[svc]), \
+                mock.patch.object(windows, "_registry_services", return_value=iter(())), \
                 mock.patch.object(windows, "loaded_modules", return_value=None), \
                 mock.patch.object(windows, "hardening", return_value={}), \
                 mock.patch.object(windows, "signatures", side_effect=lambda paths: sent.extend(paths) or {}), \

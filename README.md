@@ -112,8 +112,11 @@ Exit codes: `0` nothing at `--fail-on` level (default `high`) or worse, `1` foun
 The catalogue (about 36 MB) is downloaded once and kept as a small index in
 `%LOCALAPPDATA%\driver-guard`.
 
-Run it as administrator to also see drivers loaded without a service entry; without it, everything
-registered as a service is still checked.
+Run it as administrator to also see drivers loaded without a service entry. Without it, every driver service
+whose registry key the user can open is checked: Windows' service list (WMI) leaves some out for a standard
+user (on one Windows 11 machine 4 of 450: two whose access list refuses the user, the file-system recognizer and
+one third-party kernel driver), so driver-guard reads the registry too and lists those with state `Unknown`.
+A service key the user cannot open stays unseen (there were none on that machine).
 
 ```
 pip install git+https://github.com/njuj/driver-guard
