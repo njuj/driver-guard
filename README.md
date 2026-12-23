@@ -108,7 +108,11 @@ driver-guard --offline             # never download
 driver-guard --db drivers.json     # a LOLDrivers drivers.json you already have
 ```
 
-Exit codes: `0` nothing at `--fail-on` level (default `high`) or worse, `1` found, `2` could not run.
+Exit codes: `0` nothing at `--fail-on` level (default `high`) or worse, `1` found, `2` could not run: a bad
+option, a named path that does not exist (nothing is checked then), checking this PC on a system other than
+Windows, or an unexpected error (a bug: Python's traceback, escaped, on stderr). A file that exists but cannot be
+read, or is not a valid driver image, is a `low` finding, not an error. A folder with no drivers in it gives
+`0 drivers` and exit `0`.
 The catalogue (about 36 MB) is downloaded once and kept as a small index in
 `%LOCALAPPDATA%\driver-guard`.
 
@@ -179,7 +183,7 @@ used), `authentihash_sha1`, `loldrivers.verified`, `capabilities.evidence`, `cap
   catalogue at all, the report ends with "not checked against LOLDrivers", never "no known vulnerable
   drivers", and the JSON has `"catalogue": null`.
 * **Terminal safety.** Paths, service names, a driver's version information, signer names and catalogue
-  text, and catalogue error messages, are printed with control characters and bidi or invisible marks escaped (`\x1b`, `\u202e`): a file
+  text, and catalogue error messages, are printed with control characters, bidi or invisible marks, lone surrogates and code points unassigned in the running Python's Unicode escaped (`\x1b`, `\u202e`, `\u2065`): a file
   or service name cannot move the cursor, retitle the terminal, hide a line or reverse a name. The JSON
   output escapes them as JSON does.
 * **Known limitations.**

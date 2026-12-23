@@ -347,6 +347,15 @@ class Evidence(unittest.TestCase):
 
 
 class Output(unittest.TestCase):
+    def test_exit_codes_as_the_readme_says(self):
+        with tempfile.TemporaryDirectory() as t:
+            code, out, err = quiet_main("--offline", "--db", str(Path(t) / "none.json"), str(Path(t) / "nope.sys"))
+            self.assertEqual((code, out), (2, ""))                  # a named path that does not exist: nothing checked
+            self.assertIn("not found", err)
+            code, out, _ = quiet_main("--offline", "--json", t)       # a folder with no drivers
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out)["drivers"], [])
+
     def test_names_cannot_drive_the_terminal(self):
         d = Driver("C:\\drv\\a\x1b]0;title\x07\u202egnp.sys", service="svc\x1b[8m", state="Running", exists=True,
                    sig={"status": "Valid", "signer": "CN=Vendor\x1b[2J", "company": "Acme\nHIGH     fake.sys",
