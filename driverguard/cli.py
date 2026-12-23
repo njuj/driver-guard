@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+import traceback
 import unicodedata
 
 from . import __version__, analyze, lol, windows
@@ -143,6 +144,15 @@ def render(drivers, hard, extra, catalogue, admin, shown, color=True) -> str:
 
 
 def main(argv=None) -> int:
+    try:
+        return _main(argv)
+    except Exception:  # noqa: BLE001 - a bug: Python's traceback, escaped (it can quote the input), and 2, the error code
+        for line in traceback.format_exc().rstrip("\n").split("\n"):   # not splitlines(): it also splits on \x1c, \x85, \u2028
+            print(_clean(line), file=sys.stderr)
+        return 2
+
+
+def _main(argv=None) -> int:
     _console_utf8()
     ap = argparse.ArgumentParser(prog="driver-guard", description=__doc__)
     ap.add_argument("paths", nargs="*", help="driver files or folders to check (default: this PC's drivers)")

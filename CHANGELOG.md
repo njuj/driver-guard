@@ -3,6 +3,9 @@
 ## Unreleased
 
 ### Security
+- An unexpected error (a bug) now exits 2, the documented error code, with Python's traceback escaped like the
+  rest of the output. Before, it left main: exit 1, which means findings, and the traceback, which can quote
+  the input, raw on stderr.
 - Driver services that Windows' service list (WMI `Win32_SystemDriver`) does not show a standard user are now
   read from the registry and checked, with state `Unknown`. On one Windows 11 machine WMI listed 446 of 450
   driver services: two whose access list refuses the user, the file-system recognizer and one third-party kernel
