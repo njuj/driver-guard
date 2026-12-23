@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+- `--version` prints `driver-guard 0.3.0`, the tool's name and version, as regtrace, evtx-hunter and panoptes do;
+  before it printed the bare version.
+
 ### Security
 - A usage error printed the argument argparse quotes back raw: an unknown option such as a file name that starts with
   `-` could carry terminal escapes or bidi marks to stderr. The error text is now escaped like the rest of the output.

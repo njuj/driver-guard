@@ -169,7 +169,7 @@ def _main(argv=None) -> int:
     ap.add_argument("--fail-on", choices=SEVERITIES[:4], default="high",
                     help="exit 1 when a finding at this level or worse exists (default: high)")
     ap.add_argument("--no-color", action="store_true")
-    ap.add_argument("--version", action="version", version=__version__)
+    ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     a = ap.parse_args(argv)
 
     try:

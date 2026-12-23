@@ -211,6 +211,14 @@ class NormalizeTest(unittest.TestCase):
 
 
 class CliTest(unittest.TestCase):
+    def test_version_names_the_tool(self):
+        # the form regtrace, evtx-hunter and panoptes print ("<tool> <version>"), not the bare version
+        from driverguard import __version__
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as e:
+            cli.main(["--version"])
+        self.assertEqual((e.exception.code, out.getvalue()), (0, f"driver-guard {__version__}\n"))
+
     def test_folder_scan_finds_a_listed_file(self):
         with tempfile.TemporaryDirectory() as t:
             sample = Path(t) / "drivers" / "oldtool.sys"
