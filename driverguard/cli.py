@@ -27,6 +27,11 @@ def _clean(text: str) -> str:
     return "".join(ch.encode("unicode_escape").decode() if unicodedata.category(ch) in _UNSAFE else ch for ch in text)
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        super().error(_clean(message))     # argparse quotes the offending argument (a file name can start with -)
+
+
 def _console_utf8():
     for s in (sys.stdout, sys.stderr):
         try:
@@ -154,7 +159,7 @@ def main(argv=None) -> int:
 
 def _main(argv=None) -> int:
     _console_utf8()
-    ap = argparse.ArgumentParser(prog="driver-guard", description=__doc__)
+    ap = _Parser(prog="driver-guard", description=__doc__)
     ap.add_argument("paths", nargs="*", help="driver files or folders to check (default: this PC's drivers)")
     ap.add_argument("--json", action="store_true", help="machine-readable output")
     ap.add_argument("--all", action="store_true", help="also show informational findings")

@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Security
+- A usage error printed the argument argparse quotes back raw: an unknown option such as a file name that starts with
+  `-` could carry terminal escapes or bidi marks to stderr. The error text is now escaped like the rest of the output.
 - An import descriptor whose thunks or names point outside the file's data no longer ends the import walk: the
   next descriptors are still read, so a weapon imported after a damaged descriptor is still seen (the table is
   still reported as not fully read). Stopping at the first one hid a BYOVD candidate.
