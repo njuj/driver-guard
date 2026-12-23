@@ -3,8 +3,11 @@
 ## Unreleased
 
 ### Security
+- An import table that points outside the file's data (its directory, a descriptor's thunks or a name) is now
+  reported at `low` as not fully read, like one past the entry limit. Before, the imports that could not be read
+  were dropped without a word, so a weapon there went unseen. 943 real drivers of one Windows 11 PC read the same.
 - A driver file that is not a valid PE image (not a PE, cut short, headers or a section past the end of the file,
-  overlapping sections) is now reported at `low` as *not a valid driver image*: its Authenticode hash cannot be
+  sections that together cover more than the file) is now reported at `low` as *not a valid driver image*: its Authenticode hash cannot be
   computed, so LOLDrivers was matched by file hash only, which the report did not say. Headers or a section past
   the end of the file used to give an Authenticode hash over bytes the file does not have. On 943 real drivers of
   one Windows 11 PC the hash is unchanged and none is newly refused.

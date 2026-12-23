@@ -122,6 +122,23 @@ class ForgedImages(unittest.TestCase):
         d = judged_file(import_table(1, caps.MAX_THUNKS + 10))
         self.assertIn("not fully read", d.findings[0].title)
 
+    def test_an_import_table_that_cannot_be_read_is_marked_incomplete(self):
+        # before: the unread imports were dropped without a word, so a weapon could go unseen
+        good = import_table(1, 1, OPEN_DEVICE + ["MmMapIoSpace"])
+        self.assertTrue(caps.capabilities(good).byovd)
+        dirs = 0x40 + 24 + 112
+        lost_dir, lost_thunks = bytearray(good), bytearray(good)
+        struct.pack_into("<I", lost_dir, dirs + 8, 0xFFFFFFF0)
+        struct.pack_into("<IIIII", lost_thunks, 0x400 + 20, 0x7FFF0000, 0, 0, 0x1000, 0x7FFF0000)
+        names_at = good.rindex(b"IoCreateDevice") - 2
+        for name, data in (("import directory", bytes(lost_dir)), ("thunks", bytes(lost_thunks)),
+                           ("cut in the names", good[:names_at + 4])):
+            with self.subTest(name):
+                c = caps.capabilities(data)
+                self.assertFalse(c.complete)
+                self.assertIn("points outside the file's data", c.gap)
+                self.assertIn("not fully read", judged_file(data).findings[-1].title)
+
     def test_capabilities_carry_their_evidence(self):
         c = caps.capabilities(make_driver(OPEN_DEVICE + ["MmMapIoSpace"], b"\x0f\x22\xc0\xc3"))
         self.assertIn("imports MmMapIoSpace", c.evidence)

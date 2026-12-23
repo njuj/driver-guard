@@ -159,9 +159,8 @@ def judge(d: Driver, catalogue: Catalogue | None) -> None:
         f.append(Finding("low", f"not a valid driver image: {d.image_error}",
                          "its Authenticode hash could not be computed, so LOLDrivers was matched by file hash only" +
                          ("" if c else ", and what it can do was not read"), "confirmed"))
-    if c and not c.complete:
-        f.append(Finding("low", f"import table past {capslib.MAX_THUNKS} entries: what it can do was not fully read",
-                         confidence="confirmed"))
+    if c and c.gap:
+        f.append(Finding("low", c.gap, confidence="confirmed"))
 
     if d.sig and not d.match:
         status, signer = d.sig.get("status", ""), d.sig.get("signer", "")
