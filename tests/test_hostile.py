@@ -379,6 +379,7 @@ class NetworkPaths(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t, \
                 mock.patch.object(windows, "services", return_value=[svc]), \
                 mock.patch.object(windows, "_registry_services", return_value=iter(entries)), \
+                mock.patch.object(windows, "_drive_type", return_value=3), \
                 mock.patch.object(windows, "loaded_modules", return_value=None), \
                 mock.patch.object(windows, "hardening", return_value={}), \
                 mock.patch.object(windows, "signatures", return_value={}), \
