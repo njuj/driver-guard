@@ -43,6 +43,8 @@ def authentihashes(data: bytes, algos=("sha256", "sha1")) -> dict[str, str]:
         cert_off, cert_size = struct.unpack_from("<II", data, secdir)
     except struct.error:
         raise PEError("truncated header") from None
+    if size_of_headers > len(data):
+        raise PEError("the headers run past the end of the file")
     sections = []
     sec = opt + opt_size
     covered = 0
@@ -52,6 +54,8 @@ def authentihashes(data: bytes, algos=("sha256", "sha1")) -> dict[str, str]:
         except struct.error:
             raise PEError("truncated section table") from None
         if rawsize:
+            if raw + rawsize > len(data):
+                raise PEError(f"section {i + 1} runs past the end of the file")
             sections.append((raw, rawsize))
             covered += max(0, min(raw + rawsize, len(data)) - raw)
     if covered > len(data):                             # overlapping sections would hash the same bytes again

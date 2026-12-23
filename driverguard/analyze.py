@@ -40,6 +40,7 @@ class Driver:
     sig: dict | None = None
     match: tuple[Entry, str] | None = None
     caps: capslib.Caps | None = None
+    image_error: str | None = None  # why the Authenticode hash could not be computed
     findings: list[Finding] = field(default_factory=list)
 
     @property
@@ -80,7 +81,9 @@ def read(d: Driver, catalogue: Catalogue | None) -> None:
             st = os.fstat(f.fileno())
             if _not_read(d, st.st_mode, st.st_size):
                 return
-            data = f.read(MAX_FILE + 1)
+            data = f.read(st.st_size + 1)                    # not MAX_FILE + 1: Python reserves what it is asked for
+            if len(data) > st.st_size:                       # it grew since fstat: read on, still bounded
+                data += f.read(MAX_FILE + 1 - len(data))
         if _not_read(d, st.st_mode, len(data)):
             return
     except OSError as e:
@@ -93,8 +96,8 @@ def read(d: Driver, catalogue: Catalogue | None) -> None:
     try:
         auth = pe.authentihashes(data)
         d.auth, d.auth_sha1 = auth["sha256"], auth["sha1"]
-    except pe.PEError:
-        d.auth = None
+    except pe.PEError as e:
+        d.auth, d.image_error = None, str(e)
     d.caps = capslib.capabilities(data)
     if catalogue:
         d.match = catalogue.by_hash(d.hashes, d.auth, d.auth_sha1)
@@ -152,6 +155,10 @@ def judge(d: Driver, catalogue: Catalogue | None) -> None:
                          "Keep it only if you use the hardware or tool it came with" +
                          (f"; it also can: {capslib.WORDS['msr']}" if "msr" in c.found else ""),
                          "suspicious", c.evidence + ([f"file name listed in LOLDrivers {same.id}"] if same else [])))
+    if d.image_error:
+        f.append(Finding("low", f"not a valid driver image: {d.image_error}",
+                         "its Authenticode hash could not be computed, so LOLDrivers was matched by file hash only" +
+                         ("" if c else ", and what it can do was not read"), "confirmed"))
     if c and not c.complete:
         f.append(Finding("low", f"import table past {capslib.MAX_THUNKS} entries: what it can do was not fully read",
                          confidence="confirmed"))

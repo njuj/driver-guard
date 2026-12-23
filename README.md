@@ -164,10 +164,10 @@ used), `authentihash_sha1`, `loldrivers.verified`, `capabilities.evidence`, `cap
 
   | Limit | Value |
   |---|---|
-  | driver file read | 512 MB (the largest driver on the test PC, an NVIDIA display driver, is 98 MB); a bigger file is reported at `low` as not read |
+  | driver file read | 512 MB (the largest driver on the test PC, an NVIDIA display driver, is 98 MB); a bigger file is reported at `low` as not read; only the file's own size is allocated (a live scan of this PC's 446 drivers peaked at 121 MB, 539 MB before) |
   | sections read for capabilities | 96, the Windows loader's own limit; overlapping code sections are searched once |
   | import descriptors and entries | 16,384 (Windows' tcpip.sys has 818 imports); a longer table is reported at `low`: what the driver can do was not fully read |
-  | Authenticode hash | not computed when the sections overlap (the file hashes are still matched) |
+  | Authenticode hash | not computed when the file is not a PE image, its headers or a section run past the end of the file, or the sections overlap; reported at `low` as *not a valid driver image* (the file hashes are still matched) |
   | catalogue download | 128 MB |
 
   Measured on forged files before and after these limits: a 4.8 MB driver with 20,000 sections that all

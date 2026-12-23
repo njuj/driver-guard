@@ -3,6 +3,13 @@
 ## Unreleased
 
 ### Security
+- A driver file that is not a valid PE image (not a PE, cut short, headers or a section past the end of the file,
+  overlapping sections) is now reported at `low` as *not a valid driver image*: its Authenticode hash cannot be
+  computed, so LOLDrivers was matched by file hash only, which the report did not say. Headers or a section past
+  the end of the file used to give an Authenticode hash over bytes the file does not have. On 943 real drivers of
+  one Windows 11 PC the hash is unchanged and none is newly refused.
+- Reading a driver allocated the whole 512 MB read limit, whatever the file's size (Python reserves what
+  `read(n)` asks for): a live scan peaked at 539 MB. It now reads the file's size, still bounded: 121 MB.
 - An unexpected error (a bug) now exits 2, the documented error code, with Python's traceback escaped like the
   rest of the output. Before, it left main: exit 1, which means findings, and the traceback, which can quote
   the input, raw on stderr.

@@ -148,6 +148,39 @@ class Files(unittest.TestCase):
         self.assertIsNone(d.hashes)
         self.assertIn("not read", d.findings[0].title)
 
+    def test_reading_a_small_driver_does_not_reserve_the_whole_limit(self):
+        # before: f.read(MAX_FILE + 1) made Python allocate 512 MB for every driver, whatever its size
+        import tracemalloc
+        with tempfile.TemporaryDirectory() as t:
+            path = Path(t) / "small.sys"
+            path.write_bytes(make_driver(OPEN_DEVICE))
+            tracemalloc.start()
+            try:
+                analyze.read(Driver(str(path)), None)
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+        self.assertLess(peak, 16 * 2**20)
+
+    def test_a_file_that_is_not_a_valid_image_says_so(self):
+        # before: no Authenticode hash and no word about it (or a hash over bytes the file does not have)
+        good = make_driver(OPEN_DEVICE)
+        lfanew = struct.unpack_from("<I", good, 0x3C)[0]
+        opt = lfanew + 24
+        sec = opt + struct.unpack_from("<H", good, lfanew + 20)[0]
+        headers_past_end = bytearray(good)
+        struct.pack_into("<I", headers_past_end, opt + 60, len(good) + 0x1000)
+        section_past_end = bytearray(good)
+        struct.pack_into("<I", section_past_end, sec + 16, len(good))
+        for name, data, why in (("text", b"hello" * 100, "not a PE file"), ("cut", good[:0x100], "the headers run past the end of the file"),
+                                ("headers", bytes(headers_past_end), "the headers run past the end of the file"),
+                                ("section", bytes(section_past_end), "section 1 runs past the end of the file")):
+            with self.subTest(name):
+                d = judged_file(data)
+                self.assertIsNone(d.auth)
+                self.assertIsNotNone(d.hashes)                          # the file hashes are still matched
+                self.assertIn(f"not a valid driver image: {why}", [f.title for f in d.findings])
+
     @unittest.skipUnless(hasattr(os, "mkfifo"), "needs FIFOs")
     def test_fifo_is_not_opened(self):
         with tempfile.TemporaryDirectory() as t:
