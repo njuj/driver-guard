@@ -3,6 +3,11 @@
 ## Unreleased
 
 ### Security
+- An import descriptor whose thunks or names point outside the file's data no longer ends the import walk: the
+  next descriptors are still read, so a weapon imported after a damaged descriptor is still seen (the table is
+  still reported as not fully read). Stopping at the first one hid a BYOVD candidate.
+- A relative driver ImagePath other than `system32\...` (for example `drivers\x.sys`) is resolved against
+  SystemRoot, as Windows does; it was looked up in the current folder. None on the test PC.
 - A driver file that exists but cannot be read (locked, or its access list refuses the user) is now a `low`
   finding, "could not read the file ... not hashed or checked against LOLDrivers". It was `info`, hidden without
   `--all`, so the report showed the driver with no word that it was never checked.

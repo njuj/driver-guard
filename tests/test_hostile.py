@@ -139,6 +139,17 @@ class ForgedImages(unittest.TestCase):
                 self.assertIn("points outside the file's data", c.gap)
                 self.assertIn("not fully read", judged_file(data).findings[-1].title)
 
+    def test_damage_in_one_import_descriptor_keeps_the_next_ones(self):
+        # e5-qa review of unit 06: it stopped at the first damaged descriptor, so the weapons imported by a later
+        # one were lost and a BYOVD candidate looked harmless
+        good = bytearray(import_table(1, 1, OPEN_DEVICE + ["MmMapIoSpace"]))
+        struct.pack_into("<I", good, 0x400, 0x7FFF0000)                 # descriptor 0: its thunks unmapped
+        struct.pack_into("<I", good, 0x400 + 16, 0x7FFF0000)
+        c = caps.capabilities(bytes(good))
+        self.assertTrue(c.byovd)
+        self.assertFalse(c.complete)
+        self.assertIn("points outside the file's data", c.gap)
+
     def test_capabilities_carry_their_evidence(self):
         c = caps.capabilities(make_driver(OPEN_DEVICE + ["MmMapIoSpace"], b"\x0f\x22\xc0\xc3"))
         self.assertIn("imports MmMapIoSpace", c.evidence)
@@ -454,11 +465,15 @@ class NetworkPaths(unittest.TestCase):
         entries = [("Known", {"Type": 1, "ImagePath": r"\SystemRoot\System32\drivers\known.sys"}),
                    ("Hidden", {"Type": 1, "Start": 4, "ImagePath": r"\??\C:\Games\AC\hidden.sys", "DisplayName": "H"}),
                    ("NoImage", {"Type": 2, "Start": 3}),
-                   ("AppSvc", {"Type": 16, "ImagePath": r"C:\x\svc.exe"}), ("NoType", {})]
+                   ("AppSvc", {"Type": 16, "ImagePath": r"C:\x\svc.exe"}), ("NoType", {}),
+                   ("Rel", {"Type": 1, "Start": 3, "ImagePath": r"drivers\rel.sys"}),             # e5-qa review L1
+                   ("Share", {"Type": 1, "Start": 3, "ImagePath": r"\??\UNC\srv.invalid\s\x.sys"})]
         got = windows.registry_drivers({"known"}, entries)
         self.assertEqual([(s.name, s.state, s.start, s.path) for s in got],
                          [("Hidden", "Unknown", "Disabled", r"C:\Games\AC\hidden.sys"),
-                          ("NoImage", "Unknown", "Manual", windows.SYSROOT + r"\System32\drivers\NoImage.sys")])
+                          ("NoImage", "Unknown", "Manual", windows.SYSROOT + r"\System32\drivers\NoImage.sys"),
+                          ("Rel", "Unknown", "Manual", windows.SYSROOT + r"\drivers\rel.sys"),
+                          ("Share", "Unknown", "Manual", r"\\srv.invalid\s\x.sys")])
         svc = windows.Service("Known", "Known", "Running", "System", r"C:\k.sys", r"C:\k.sys")
         with tempfile.TemporaryDirectory() as t, \
                 mock.patch.object(windows, "services", return_value=[svc]), \
@@ -470,11 +485,14 @@ class NetworkPaths(unittest.TestCase):
                 mock.patch.object(sys, "platform", "win32"):
             db = Path(t) / "drivers.json"
             db.write_text(json.dumps(fake_catalogue(md5="0" * 32)))
+            calls = self.recorder()
             out = io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
                 cli.main(["--db", str(db), "--json"])
         listed = {d["service"]: d["state"] for d in json.loads(out.getvalue())["drivers"]}
-        self.assertEqual(listed, {"Known": "Running", "Hidden": "Unknown", "NoImage": "Unknown"})
+        self.assertEqual(listed, {"Known": "Running", "Hidden": "Unknown", "NoImage": "Unknown", "Rel": "Unknown",
+                                  "Share": "Unknown"})
+        self.assertEqual([c for c in calls if "srv.invalid" in c], [])      # the registry's share is never opened
 
     def test_live_scan_never_touches_the_share(self):
         sent = []

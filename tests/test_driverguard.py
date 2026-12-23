@@ -203,7 +203,9 @@ class NormalizeTest(unittest.TestCase):
                  r"System32\drivers\a.sys": root + r"\System32\drivers\a.sys",
                  r"\??\C:\Tools\a.sys": r"C:\Tools\a.sys",
                  r'"C:\Program Files\V\a.sys"': r"C:\Program Files\V\a.sys",
-                 r"%windir%\a.sys": root + r"\a.sys"}
+                 r"%windir%\a.sys": root + r"\a.sys",
+                 r"drivers\a.sys": root + r"\drivers\a.sys",           # any relative path, not only system32\
+                 r"\??\UNC\srv.invalid\s\a.sys": r"\\srv.invalid\s\a.sys"}
         for raw, want in cases.items():
             self.assertEqual(windows.normalize(raw), want, raw)
 

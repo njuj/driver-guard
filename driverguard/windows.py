@@ -32,10 +32,10 @@ def normalize(raw: str) -> str:
     p = re.sub(r"(?i)^\\\?\?\\UNC\\", r"\\\\", p)          # \??\UNC\host\share: a share, not a relative path
     p = re.sub(r"^\\\?\?\\", "", p)
     p = re.sub(r"(?i)^(\\SystemRoot|%SystemRoot%|%windir%)\\", lambda m: SYSROOT + "\\", p)
-    if re.match(r"(?i)^system32\\", p):
-        p = SYSROOT + "\\" + p
     if re.match(r"(?i)^\\Windows\\", p):
         p = SYSROOT[:2] + p
+    if p and not re.match(r"^[A-Za-z]:|^\\", p):        # relative (system32\..., drivers\...): Windows uses SystemRoot
+        p = SYSROOT + "\\" + p
     return p
 
 

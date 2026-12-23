@@ -104,6 +104,7 @@ def _imports(data: bytes, lfanew: int, sections) -> tuple[set[str], str]:
     names: set[str] = set()
     budget = MAX_THUNKS
     unreadable = "the import table points outside the file's data: what it can do was not fully read"
+    gap = ""                                        # a damaged descriptor: noted, the next ones are still read
     if not imp_rva:
         return names, ""
     d = off(imp_rva)
@@ -112,7 +113,7 @@ def _imports(data: bytes, lfanew: int, sections) -> tuple[set[str], str]:
             return names, unreadable
         oft, _, _, name_rva, ft = struct.unpack_from("<IIIII", data, d)
         if not (oft or name_rva or ft):
-            return names, ""
+            return names, gap
         d += 20
         if not budget:
             return names, f"import table past {MAX_THUNKS} entries: what it can do was not fully read"
@@ -120,7 +121,8 @@ def _imports(data: bytes, lfanew: int, sections) -> tuple[set[str], str]:
         t = off(oft or ft)
         while True:
             if t is None or t + (8 if wide else 4) > len(data):
-                return names, unreadable
+                gap = unreadable
+                break
             v = struct.unpack_from("<Q" if wide else "<I", data, t)[0]
             if not v:
                 break
@@ -130,8 +132,9 @@ def _imports(data: bytes, lfanew: int, sections) -> tuple[set[str], str]:
             if not v >> (63 if wide else 31):                     # by name, not by ordinal
                 h = off(v & 0x7FFFFFFF)
                 if h is None:
-                    return names, unreadable
-                names.add(cstr(h + 2))
+                    gap = unreadable
+                else:
+                    names.add(cstr(h + 2))
             t += 8 if wide else 4
 
 
