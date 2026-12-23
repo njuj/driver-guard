@@ -32,6 +32,7 @@ class Driver:
     state: str = ""                 # Running | Stopped | "" (a file given on the command line)
     start: str = ""
     loaded: bool = False            # in the kernel's module list (administrator only)
+    remote: bool = False            # the system names a share or device path: never opened (no SMB login to it)
     exists: bool = False
     hashes: dict | None = None
     auth: str | None = None
@@ -67,6 +68,8 @@ def _not_read(d: Driver, mode: int, size: int) -> bool:
 
 
 def read(d: Driver, catalogue: Catalogue | None) -> None:
+    if d.remote:
+        return
     try:
         st = os.stat(d.path)
         if _not_read(d, st.st_mode, st.st_size):
@@ -165,7 +168,13 @@ def judge(d: Driver, catalogue: Catalogue | None) -> None:
         elif status and status != "Valid":
             f.append(Finding("low", f"signature not trusted ({status})", signer, "confirmed", why))
 
-    if d.exists:
+    if d.remote:
+        f.append(Finding("medium" if d.running else "low", "driver file on a network share or device path: not opened",
+                         f"{d.path}. Drivers belong on the system disk; reading it would send this account's "
+                         "Windows credentials to the host it names, so it was not hashed, checked against "
+                         "LOLDrivers or verified", "suspicious",
+                         [f"{'service' if d.service else 'module'} path is not a local file: {d.path}"]))
+    elif d.exists:
         risk = _location(d.path)
         if risk:
             f.append(Finding(risk, "driver kept in a folder ordinary programs can write to",

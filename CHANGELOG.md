@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Security
+- A driver service whose path named a share (`\\host\share\x.sys`) was opened, hashed and sent to
+  PowerShell for its signature, which logs the account running driver-guard (usually an administrator) in to
+  that host over SMB. Setting a service's path needs administrator rights or a service whose access list
+  is too loose. Such paths are now reported (`medium` if running, `low` if not) and never opened.
+  `\??\UNC\host\share` service paths were read as a relative `UNC\...` path; they now come out as the share.
+
 ## 0.3.0
 
 ### Security

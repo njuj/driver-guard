@@ -151,6 +151,11 @@ used), `authentihash_sha1`, `loldrivers.verified`, `capabilities.evidence`, `cap
 * **Read-only.** It never loads, unloads, starts or stops a driver and never opens a handle to one. It reads
   driver files as data, asks Windows for its driver services, loaded module names and signature verdicts,
   and reads three registry values.
+* **No logins to other machines.** A driver service or loaded module whose path is on a share (`\\host\share`,
+  `\??\UNC\...`, a drive letter mapped to a share) or another `\\?\`/`\\.\` form is never opened or sent for a
+  signature check: opening it would log this account in to that host over SMB. It is reported instead
+  (`medium` if it is running, `low` if not), and its hashes, catalogue match and signature stay unknown.
+  Files you name on the command line are read wherever they are.
 * **Bounded work on forged files.** Driver files are attacker-controlled input, so what their headers
   ask for is bounded:
 
@@ -186,6 +191,8 @@ used), `authentihash_sha1`, `loldrivers.verified`, `capabilities.evidence`, `cap
   - The location check goes by the path (Temp, a user folder, ProgramData); it does not read the
     folder's access list.
   - The FIFO test runs on Linux and macOS only (Windows has no FIFOs in the file system).
+  - The share check reads the path and the drive type. A local folder that is a symbolic link to a share
+    is not caught (making one needs administrator rights or Developer Mode).
 
 ## Tests
 
@@ -198,8 +205,9 @@ minimal driver images built in the test (an open device with each weapon, an acc
 `wrmsr` byte pair alone, a Windows-signed driver) and on 400 randomly damaged files; on Windows the Authenticode
 hash is checked against Windows' own on real drivers, and the live inventory is read. `tests/test_hostile.py`
 holds forged drivers (overlapping sections, import tables past the limit or behind 64 descriptors), damaged
-catalogues, a catalogue server answering more than the limit, and names carrying terminal escapes and bidi
-marks.
+catalogues, a catalogue server answering more than the limit, names carrying terminal escapes and bidi
+marks, a service on a share (every file call is recorded; the share's name never resolves), 1,500 more seeded
+random damages for the Authenticode hash, and 50 seeded re-signings that must leave it unchanged.
 
 ## License
 

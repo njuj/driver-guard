@@ -42,6 +42,8 @@ def live() -> tuple[list[Driver], dict, bool]:
     for p in loaded or []:
         d = drivers.setdefault(p.lower(), Driver(p, state="Running"))
         d.loaded = True
+    for d in drivers.values():
+        d.remote = windows.on_network(d.path)
     return list(drivers.values()), windows.hardening(), loaded is not None
 
 
@@ -170,8 +172,8 @@ def main(argv=None) -> int:
         return 2
     else:
         drivers, hard, admin = live()
-    sigs = windows.signatures([d.path for d in drivers if os.path.exists(d.path)]) if sys.platform == "win32" \
-        else None
+    sigs = windows.signatures([d.path for d in drivers if not d.remote and os.path.exists(d.path)]) \
+        if sys.platform == "win32" else None
     analyze.run(drivers, catalogue, sigs)
     extra = analyze.hardening(hard)
 

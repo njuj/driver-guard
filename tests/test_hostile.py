@@ -21,7 +21,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from driverguard import analyze, caps, cli, lol, pe  # noqa: E402
+from driverguard import analyze, caps, cli, lol, pe, windows  # noqa: E402
 from driverguard.analyze import Driver  # noqa: E402
 from drvbuild import make_driver  # noqa: E402
 from test_driverguard import fake_catalogue  # noqa: E402
@@ -307,6 +307,109 @@ class Output(unittest.TestCase):
         self.assertNotIn("no known vulnerable", out)
         self.assertIn("not checked against LOLDrivers", out)
 
+
+
+class NetworkPaths(unittest.TestCase):
+    """A service whose file is on a share: opening it would log this account in to that host over SMB. srv.invalid
+    never resolves, and every file call is recorded, so nothing here reaches a network."""
+    SHARE = r"\\srv.invalid\share\evil.sys"
+
+    def recorder(self):
+        calls = []
+        real = {"stat": os.stat, "open": os.open, "exists": os.path.exists}
+
+        def wrap(name):
+            def call(path, *a, **k):
+                calls.append(str(path))
+                if "srv.invalid" in str(path):
+                    if name == "exists":
+                        return False
+                    raise OSError(53, "the network path was not found (recorded, not sent)")
+                return real[name](path, *a, **k)
+            return call
+        patches = [mock.patch("os.stat", wrap("stat")), mock.patch("os.open", wrap("open")),
+                   mock.patch("os.path.exists", wrap("exists"))]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        return calls
+
+    def test_service_path_forms_that_name_a_share(self):
+        self.assertEqual(windows.normalize(r"\??\UNC\srv.invalid\share\a.sys"), r"\\srv.invalid\share\a.sys")
+        for p in (self.SHARE, r"\\?\UNC\srv.invalid\share\a.sys", "//srv.invalid/share/a.sys",
+                  r"\\?\GLOBALROOT\Device\Mup\srv.invalid\a.sys"):
+            self.assertTrue(windows.on_network(p), p)
+        for p in (r"\\?\C:\Windows\System32\drivers\a.sys", r"\\.\C:\a.sys", "System32\\drivers\\a.sys"):
+            self.assertFalse(windows.on_network(p), p)
+        with mock.patch.object(windows, "_drive_type", return_value=4):
+            self.assertTrue(windows.on_network(r"Z:\drivers\a.sys"))
+        with mock.patch.object(windows, "_drive_type", return_value=3):
+            self.assertFalse(windows.on_network(r"C:\Windows\System32\drivers\a.sys"))
+
+    def test_a_share_is_reported_and_never_opened(self):
+        d = Driver(self.SHARE, service="evil", state="Running", remote=True)
+        calls = self.recorder()
+        analyze.run([d], None, {})
+        self.assertEqual([c for c in calls if "srv.invalid" in c], [])
+        self.assertEqual([(f.severity, f.title) for f in d.findings],
+                         [("medium", "driver file on a network share or device path: not opened")])
+        self.assertFalse(d.exists)
+
+    def test_live_scan_never_touches_the_share(self):
+        sent = []
+        svc = windows.Service("evil", "Evil", "Running", "System", self.SHARE, self.SHARE)
+        with tempfile.TemporaryDirectory() as t, \
+                mock.patch.object(windows, "services", return_value=[svc]), \
+                mock.patch.object(windows, "loaded_modules", return_value=None), \
+                mock.patch.object(windows, "hardening", return_value={}), \
+                mock.patch.object(windows, "signatures", side_effect=lambda paths: sent.extend(paths) or {}), \
+                mock.patch.object(sys, "platform", "win32"):
+            db = Path(t) / "drivers.json"
+            db.write_text(json.dumps(fake_catalogue(md5="0" * 32)))
+            calls = self.recorder()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                cli.main(["--db", str(db), "--json"])
+        self.assertEqual(([c for c in calls if "srv.invalid" in c], sent), ([], []))
+        drv = json.loads(out.getvalue())["drivers"][0]
+        self.assertEqual((drv["exists"], drv["hashes"]), (False, None))
+        self.assertIn("network share", drv["findings"][0]["title"])
+
+
+class DamagedImagesProperty(unittest.TestCase):
+    """Seeded random damage to a driver image: the Authenticode hash either comes out or fails with PEError, and
+    what Authenticode leaves out (checksum, certificate entry and table) never changes it."""
+
+    def test_damage_gives_a_hash_or_pe_error_never_a_crash(self):
+        import random
+        rnd = random.Random(11)
+        good = make_driver(OPEN_DEVICE + ["MmMapIoSpace"], code=b"\x90" * 50 + b"\xc3")
+        for _ in range(1500):
+            data = bytearray(good[:rnd.randrange(len(good))] if rnd.random() < .3 else good)
+            for _ in range(rnd.randrange(1, 16)):
+                if data:
+                    where = rnd.randrange(min(len(data), 0x400)) if rnd.random() < .7 else rnd.randrange(len(data))
+                    data[where] = rnd.randrange(256)
+            try:
+                pe.authentihashes(bytes(data))
+            except pe.PEError:
+                pass
+            caps.capabilities(bytes(data))
+
+    def test_signing_again_keeps_the_authentihash(self):
+        import random
+        rnd = random.Random(12)
+        good = make_driver(OPEN_DEVICE)
+        base = pe.authentihashes(good)
+        opt = struct.unpack_from("<I", good, 0x3C)[0] + 24
+        for _ in range(50):
+            cert = rnd.randbytes(rnd.randrange(8, 2000))
+            data = bytearray(good + cert)
+            struct.pack_into("<II", data, opt + 112 + 32, len(good), len(cert))
+            struct.pack_into("<I", data, opt + 64, rnd.getrandbits(32))
+            self.assertEqual(pe.authentihashes(bytes(data)), base)
+            data[0x400 + rnd.randrange(0x200)] ^= 0xFF                        # one byte of code
+            self.assertNotEqual(pe.authentihash(bytes(data)), base["sha256"])
 
 if __name__ == "__main__":
     unittest.main()

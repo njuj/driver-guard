@@ -29,6 +29,7 @@ class Service:
 def normalize(raw: str) -> str:
     """\\SystemRoot\\..., \\??\\C:\\..., system32\\drivers\\x.sys, quoted -> a plain Windows path."""
     p = raw.strip().strip('"')
+    p = re.sub(r"(?i)^\\\?\?\\UNC\\", r"\\\\", p)          # \??\UNC\host\share: a share, not a relative path
     p = re.sub(r"^\\\?\?\\", "", p)
     p = re.sub(r"(?i)^(\\SystemRoot|%SystemRoot%|%windir%)\\", lambda m: SYSROOT + "\\", p)
     if re.match(r"(?i)^system32\\", p):
@@ -36,6 +37,20 @@ def normalize(raw: str) -> str:
     if re.match(r"(?i)^\\Windows\\", p):
         p = SYSROOT[:2] + p
     return p
+
+
+def on_network(path: str) -> bool:
+    """True when opening the path would go over SMB, which sends this user's credentials to the host named in it:
+    a UNC path (\\\\host\\share, \\\\?\\UNC\\...) or a drive letter Windows maps to a share. Other \\\\?\\ and \\\\.\\
+    forms that are not a drive letter (GLOBALROOT, pipes) count too: they are not plain files either."""
+    p = path.replace("/", "\\")
+    if p.startswith("\\\\"):
+        return not re.match(r"\\\\[?.]\\[A-Za-z]:\\", p)
+    return bool(re.match(r"[A-Za-z]:\\", p)) and _drive_type(p[:3]) == 4      # DRIVE_REMOTE
+
+
+def _drive_type(root: str) -> int:
+    return ctypes.windll.kernel32.GetDriveTypeW(root) if sys.platform == "win32" else 0
 
 
 def _powershell(script: str, stdin: str = "", timeout: float = 600) -> str:
