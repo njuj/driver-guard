@@ -13,6 +13,9 @@
 - A driver file that exists but cannot be read (locked, or its access list refuses the user) is now a `low`
   finding, "could not read the file ... not hashed or checked against LOLDrivers". It was `info`, hidden without
   `--all`, so the report showed the driver with no word that it was never checked.
+- A driver path that names something other than a regular file (a folder, a device, a pipe) is now `low` too,
+  "not a regular file, not read ... not hashed or checked against LOLDrivers", for the same reason; it was `info`.
+  The path is never opened to look.
 - An import table that points outside the file's data (its directory, a descriptor's thunks or a name) is now
   reported at `low` as not fully read, like one past the entry limit. Before, the imports that could not be read
   were dropped without a word, so a weapon there went unseen. 943 real drivers of one Windows 11 PC read the same.

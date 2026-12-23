@@ -58,7 +58,9 @@ class Driver:
 
 def _not_read(d: Driver, mode: int, size: int) -> bool:
     if not stat.S_ISREG(mode):
-        d.findings.append(Finding("info", "not a regular file, not read", confidence="confirmed"))
+        # a driver path naming a device, pipe or folder is odd, and nothing about it was checked: shown, not hidden
+        d.findings.append(Finding("low", "not a regular file, not read", "not hashed or checked against LOLDrivers",
+                                  "confirmed"))
     elif size > MAX_FILE:
         d.findings.append(Finding("low", f"not read: {size / 2**20:.0f} MB, over the {MAX_FILE // 2**20} MB limit",
                                   "not hashed or checked against LOLDrivers", "confirmed"))

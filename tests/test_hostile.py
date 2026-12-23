@@ -191,6 +191,18 @@ class Files(unittest.TestCase):
         self.assertEqual(f.severity, "low")
         self.assertIn("not hashed or checked against LOLDrivers", f.detail)
 
+    def test_a_path_that_is_not_a_regular_file_is_shown(self):
+        # e1-terminal review: it was an info finding, hidden without --all, like an unreadable file before unit 07
+        with tempfile.TemporaryDirectory() as t:
+            folder = Path(t) / "folder.sys"
+            folder.mkdir()
+            d = Driver(str(folder))
+            analyze.read(d, None)
+        self.assertIsNone(d.hashes)
+        f = next(f for f in d.findings if f.title == "not a regular file, not read")
+        self.assertEqual(f.severity, "low")
+        self.assertIn("not hashed or checked against LOLDrivers", f.detail)
+
     def test_reading_a_small_driver_does_not_reserve_the_whole_limit(self):
         # before: f.read(MAX_FILE + 1) made Python allocate 512 MB for every driver, whatever its size
         import tracemalloc
