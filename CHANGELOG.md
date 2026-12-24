@@ -1,9 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.3.1
 
 ### Changed
-- `--version` prints `driver-guard 0.3.0`, the tool's name and version, as regtrace, evtx-hunter and panoptes do;
+- `--version` prints `driver-guard 0.3.1`, the tool's name and version, as regtrace, evtx-hunter and panoptes do;
   before it printed the bare version.
 
 ### Security
