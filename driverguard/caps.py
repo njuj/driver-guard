@@ -42,13 +42,14 @@ WORDS = {"msr": "write CPU model-specific registers", "cr": "switch off kernel w
 
 class Caps:
     def __init__(self, imports: set[str], found: dict[str, str], device: bool, secure: bool,
-                 evidence: list[str] | None = None, complete: bool = True):
+                 evidence: list[str] | None = None, gap: str = ""):
         self.imports = imports
         self.found = found                        # capability id -> plain words
         self.device = device                      # a symbolic link: any program can open it by name
         self.secure = secure                      # the device was created with an access list
         self.evidence = evidence or []            # the imports and code that gave each capability
-        self.complete = complete                  # False when the import table was longer than MAX_THUNKS
+        self.gap = gap                            # why the import table was not fully read, "" if it was
+        self.complete = not gap
 
     @property
     def weapons(self) -> list[str]:
@@ -82,7 +83,8 @@ def _sections(data: bytes, lfanew: int):
     return out
 
 
-def _imports(data: bytes, lfanew: int, sections) -> tuple[set[str], bool]:
+def _imports(data: bytes, lfanew: int, sections) -> tuple[set[str], str]:
+    """The imported names, and why the table was not fully read ("" when it was)."""
     opt = lfanew + 24
     magic = struct.unpack_from("<H", data, opt)[0]
     dirs = opt + (96 if magic == 0x10B else 112)
@@ -92,7 +94,7 @@ def _imports(data: bytes, lfanew: int, sections) -> tuple[set[str], bool]:
     def off(rva: int) -> int | None:
         for srva, size, raw, rawsize, _ in sections:
             if srva <= rva < srva + size and rva - srva < rawsize:
-                return raw + rva - srva
+                return raw + rva - srva if raw + rva - srva < len(data) else None    # a cut file
         return None
 
     def cstr(o: int) -> str:
@@ -101,29 +103,39 @@ def _imports(data: bytes, lfanew: int, sections) -> tuple[set[str], bool]:
 
     names: set[str] = set()
     budget = MAX_THUNKS
-    d = off(imp_rva) if imp_rva else None
-    while d is not None and d + 20 <= len(data):
+    unreadable = "the import table points outside the file's data: what it can do was not fully read"
+    gap = ""                                        # a damaged descriptor: noted, the next ones are still read
+    if not imp_rva:
+        return names, ""
+    d = off(imp_rva)
+    while True:
+        if d is None or d + 20 > len(data):
+            return names, unreadable
         oft, _, _, name_rva, ft = struct.unpack_from("<IIIII", data, d)
         if not (oft or name_rva or ft):
-            break
+            return names, gap
         d += 20
         if not budget:
-            return names, False
+            return names, f"import table past {MAX_THUNKS} entries: what it can do was not fully read"
         budget -= 1
         t = off(oft or ft)
-        while t is not None and t + (8 if wide else 4) <= len(data):
+        while True:
+            if t is None or t + (8 if wide else 4) > len(data):
+                gap = unreadable
+                break
             v = struct.unpack_from("<Q" if wide else "<I", data, t)[0]
             if not v:
                 break
             if not budget:
-                return names, False
+                return names, f"import table past {MAX_THUNKS} entries: what it can do was not fully read"
             budget -= 1
             if not v >> (63 if wide else 31):                     # by name, not by ordinal
                 h = off(v & 0x7FFFFFFF)
-                if h is not None:
+                if h is None:
+                    gap = unreadable
+                else:
                     names.add(cstr(h + 2))
             t += 8 if wide else 4
-    return names, True
 
 
 def _code_patterns(data: bytes, sections) -> tuple[dict[str, str], list[str]]:
@@ -155,7 +167,7 @@ def capabilities(data: bytes) -> Caps | None:
         if data[lfanew:lfanew + 4] != b"PE\0\0":
             return None
         sections = _sections(data, lfanew)
-        imports, complete = _imports(data, lfanew, sections)
+        imports, gap = _imports(data, lfanew, sections)
         found, evidence = _code_patterns(data, sections)
     except (struct.error, IndexError):
         return None
@@ -168,4 +180,4 @@ def capabilities(data: bytes) -> Caps | None:
     if PHYS_DEVICE in data and "ZwOpenSection" in imports:
         found.setdefault("physmem", WORDS["physmem"])
         evidence.append("opens \\Device\\PhysicalMemory (ZwOpenSection)")
-    return Caps(imports, found, bool(imports & DEVICE), bool(imports & SECURE), evidence, complete)
+    return Caps(imports, found, bool(imports & DEVICE), bool(imports & SECURE), evidence, gap)

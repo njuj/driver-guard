@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+import traceback
 import unicodedata
 
 from . import __version__, analyze, lol, windows
@@ -15,12 +16,20 @@ from .analyze import SEVERITIES, Driver
 COLOR = {"critical": "\033[1;97;41m", "high": "\033[1;91m", "medium": "\033[1;93m", "low": "\033[96m",
          "info": "\033[90m", "dim": "\033[90m", "bold": "\033[1m", "": ""}
 
+# Cs: a lone surrogate (a Windows path may hold one) would print as "?"; Cn: unassigned in this Python's Unicode,
+# and a newer Unicode may make it a format character the terminal honours. Private use (Co) stays as it is.
+_UNSAFE = frozenset(("Cc", "Cf", "Zl", "Zp", "Cs", "Cn"))
+
 
 def _clean(text: str) -> str:
     """Names from the system, a driver's version resource or the catalogue, with control characters and
     bidi or invisible marks escaped: they cannot move the cursor, retitle the terminal or reverse a name."""
-    return "".join(ch.encode("unicode_escape").decode() if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp")
-                   else ch for ch in text)
+    return "".join(ch.encode("unicode_escape").decode() if unicodedata.category(ch) in _UNSAFE else ch for ch in text)
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        super().error(_clean(message))     # argparse quotes the offending argument (a file name can start with -)
 
 
 def _console_utf8():
@@ -35,13 +44,16 @@ def _console_utf8():
 
 def live() -> tuple[list[Driver], dict, bool]:
     drivers = {}
-    for s in windows.services():
+    services = windows.services()
+    for s in services + windows.registry_drivers({s.name.lower() for s in services}):
         if s.path:
             drivers.setdefault(s.path.lower(), Driver(s.path, s.name, s.display, s.state, s.start))
     loaded = windows.loaded_modules()
     for p in loaded or []:
         d = drivers.setdefault(p.lower(), Driver(p, state="Running"))
         d.loaded = True
+    for d in drivers.values():
+        d.remote = windows.on_network(d.path)
     return list(drivers.values()), windows.hardening(), loaded is not None
 
 
@@ -94,7 +106,7 @@ def render(drivers, hard, extra, catalogue, admin, shown, color=True) -> str:
         if d.running:
             state.append("running")
         elif d.service:
-            state.append(f"stopped, start: {d.start.lower()}")
+            state.append(f"{'state unknown' if d.state == 'Unknown' else 'stopped'}, start: {d.start.lower()}")
         out.append(f" {c(sev)}{sev.upper():8}{r} {c('bold')}{_clean(d.filename)}{r}  "
                    f"{c('dim')}{_clean(', '.join(state))}{r}")
         out.append(f"          {_clean(d.path)}")
@@ -137,8 +149,17 @@ def render(drivers, hard, extra, catalogue, admin, shown, color=True) -> str:
 
 
 def main(argv=None) -> int:
+    try:
+        return _main(argv)
+    except Exception:  # noqa: BLE001 - a bug: Python's traceback, escaped (it can quote the input), and 2, the error code
+        for line in traceback.format_exc().rstrip("\n").split("\n"):   # not splitlines(): it also splits on \x1c, \x85, \u2028
+            print(_clean(line), file=sys.stderr)
+        return 2
+
+
+def _main(argv=None) -> int:
     _console_utf8()
-    ap = argparse.ArgumentParser(prog="driver-guard", description=__doc__)
+    ap = _Parser(prog="driver-guard", description=__doc__)
     ap.add_argument("paths", nargs="*", help="driver files or folders to check (default: this PC's drivers)")
     ap.add_argument("--json", action="store_true", help="machine-readable output")
     ap.add_argument("--all", action="store_true", help="also show informational findings")
@@ -148,7 +169,7 @@ def main(argv=None) -> int:
     ap.add_argument("--fail-on", choices=SEVERITIES[:4], default="high",
                     help="exit 1 when a finding at this level or worse exists (default: high)")
     ap.add_argument("--no-color", action="store_true")
-    ap.add_argument("--version", action="version", version=__version__)
+    ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     a = ap.parse_args(argv)
 
     try:
@@ -160,7 +181,7 @@ def main(argv=None) -> int:
         print("driver-guard: checking without LOLDrivers (signatures and locations only)", file=sys.stderr)
 
     if a.paths:
-        missing = [p for p in a.paths if not os.path.exists(p)]
+        missing = [p for p in a.paths if not analyze.device_path(p) and not os.path.exists(p)]
         if missing:
             print(f"driver-guard: not found: {', '.join(missing)}", file=sys.stderr)
             return 2
@@ -170,8 +191,9 @@ def main(argv=None) -> int:
         return 2
     else:
         drivers, hard, admin = live()
-    sigs = windows.signatures([d.path for d in drivers if os.path.exists(d.path)]) if sys.platform == "win32" \
-        else None
+    sigs = windows.signatures([d.path for d in drivers
+                               if not d.remote and not analyze.device_path(d.path) and os.path.exists(d.path)]) \
+        if sys.platform == "win32" else None
     analyze.run(drivers, catalogue, sigs)
     extra = analyze.hardening(hard)
 

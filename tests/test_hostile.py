@@ -21,7 +21,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from driverguard import analyze, caps, cli, lol, pe  # noqa: E402
+from driverguard import analyze, caps, cli, lol, pe, windows  # noqa: E402
 from driverguard.analyze import Driver  # noqa: E402
 from drvbuild import make_driver  # noqa: E402
 from test_driverguard import fake_catalogue  # noqa: E402
@@ -122,6 +122,34 @@ class ForgedImages(unittest.TestCase):
         d = judged_file(import_table(1, caps.MAX_THUNKS + 10))
         self.assertIn("not fully read", d.findings[0].title)
 
+    def test_an_import_table_that_cannot_be_read_is_marked_incomplete(self):
+        # before: the unread imports were dropped without a word, so a weapon could go unseen
+        good = import_table(1, 1, OPEN_DEVICE + ["MmMapIoSpace"])
+        self.assertTrue(caps.capabilities(good).byovd)
+        dirs = 0x40 + 24 + 112
+        lost_dir, lost_thunks = bytearray(good), bytearray(good)
+        struct.pack_into("<I", lost_dir, dirs + 8, 0xFFFFFFF0)
+        struct.pack_into("<IIIII", lost_thunks, 0x400 + 20, 0x7FFF0000, 0, 0, 0x1000, 0x7FFF0000)
+        names_at = good.rindex(b"IoCreateDevice") - 2
+        for name, data in (("import directory", bytes(lost_dir)), ("thunks", bytes(lost_thunks)),
+                           ("cut in the names", good[:names_at + 4])):
+            with self.subTest(name):
+                c = caps.capabilities(data)
+                self.assertFalse(c.complete)
+                self.assertIn("points outside the file's data", c.gap)
+                self.assertIn("not fully read", judged_file(data).findings[-1].title)
+
+    def test_damage_in_one_import_descriptor_keeps_the_next_ones(self):
+        # e5-qa review of unit 06: it stopped at the first damaged descriptor, so the weapons imported by a later
+        # one were lost and a BYOVD candidate looked harmless
+        good = bytearray(import_table(1, 1, OPEN_DEVICE + ["MmMapIoSpace"]))
+        struct.pack_into("<I", good, 0x400, 0x7FFF0000)                 # descriptor 0: its thunks unmapped
+        struct.pack_into("<I", good, 0x400 + 16, 0x7FFF0000)
+        c = caps.capabilities(bytes(good))
+        self.assertTrue(c.byovd)
+        self.assertFalse(c.complete)
+        self.assertIn("points outside the file's data", c.gap)
+
     def test_capabilities_carry_their_evidence(self):
         c = caps.capabilities(make_driver(OPEN_DEVICE + ["MmMapIoSpace"], b"\x0f\x22\xc0\xc3"))
         self.assertIn("imports MmMapIoSpace", c.evidence)
@@ -147,6 +175,103 @@ class Files(unittest.TestCase):
                 analyze.read(d, None)
         self.assertIsNone(d.hashes)
         self.assertIn("not read", d.findings[0].title)
+
+    def test_a_file_that_cannot_be_read_is_shown(self):
+        # before: an `info` finding, hidden without --all, so the report did not say the file was never checked
+        real = os.open
+
+        def refuse(path, *a, **k):
+            if str(path).endswith(".sys"):
+                raise PermissionError(13, "Permission denied")
+            return real(path, *a, **k)
+        with mock.patch.object(analyze.os, "open", side_effect=refuse):
+            d = judged_file(make_driver(OPEN_DEVICE))
+        self.assertIsNone(d.hashes)
+        f = next(f for f in d.findings if f.title == "could not read the file")
+        self.assertEqual(f.severity, "low")
+        self.assertIn("not hashed or checked against LOLDrivers", f.detail)
+
+    def test_a_path_that_is_not_a_regular_file_is_shown(self):
+        # e1-terminal review: it was an info finding, hidden without --all, like an unreadable file before unit 07
+        with tempfile.TemporaryDirectory() as t:
+            folder = Path(t) / "folder.sys"
+            folder.mkdir()
+            d = Driver(str(folder))
+            analyze.read(d, None)
+        self.assertIsNone(d.hashes)
+        f = next(f for f in d.findings if f.title == "not a regular file, not read")
+        self.assertEqual(f.severity, "low")
+        self.assertIn("not hashed or checked against LOLDrivers", f.detail)
+
+    @unittest.skipUnless(sys.platform == "win32", "named pipes in the Windows device namespace")
+    def test_a_device_path_is_not_even_stated(self):
+        # e1-terminal review: os.stat opens the path on Windows, so naming \\.\pipe\x made driver-guard connect to
+        # whoever serves that pipe. A local pipe of this test, nonblocking: ConnectNamedPipe says whether a client came
+        import ctypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateNamedPipeW.restype = ctypes.c_void_p
+        name = rf"\\.\pipe\driver-guard-test-{os.getpid()}"
+        h = k.CreateNamedPipeW(name, 3, 1, 1, 512, 512, 0, None)    # duplex; PIPE_NOWAIT; one instance
+        self.assertNotIn(h, (None, ctypes.c_void_p(-1).value), ctypes.get_last_error())
+        try:
+            for path in (name, name.replace("\\", "/")):
+                with self.subTest(path):
+                    code, out, err = quiet_main("--offline", "--no-color", "--all", path)
+                    self.assertIn("not a regular file, not read", out)
+                    self.assertNotIn("without a .sys extension", out)         # e1 I9: a pipe has no file name
+                    k.ConnectNamedPipe(ctypes.c_void_p(h), None)
+                    self.assertEqual(ctypes.get_last_error(), 536, "a client connected")   # ERROR_PIPE_LISTENING
+        finally:
+            k.CloseHandle(ctypes.c_void_p(h))
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows path forms")
+    def test_a_drive_path_behind_a_device_prefix_is_still_read(self):
+        # e1 L3 on unit 12: \\.\C:\...\x.sys and \\?\C:\... name files (windows.on_network says so too); unit 12
+        # took them for devices and did not read them
+        with tempfile.TemporaryDirectory() as t:
+            path = Path(t, "a.sys")
+            path.write_bytes(make_driver(OPEN_DEVICE))
+            for prefix in ("\\\\.\\", "\\\\?\\"):
+                with self.subTest(prefix):
+                    self.assertFalse(analyze.device_path(prefix + str(path.resolve())))
+                    d = Driver(prefix + str(path.resolve()))
+                    analyze.read(d, None)
+                    self.assertIsNotNone(d.hashes)
+        for raw in ("\\\\.\\pipe\\x", "//./pipe/x", "\\\\.\\C:", "\\\\?\\GLOBALROOT\\x", "\\??\\pipe\\x"):
+            self.assertTrue(analyze.device_path(raw), raw)
+
+    def test_reading_a_small_driver_does_not_reserve_the_whole_limit(self):
+        # before: f.read(MAX_FILE + 1) made Python allocate 512 MB for every driver, whatever its size
+        import tracemalloc
+        with tempfile.TemporaryDirectory() as t:
+            path = Path(t) / "small.sys"
+            path.write_bytes(make_driver(OPEN_DEVICE))
+            tracemalloc.start()
+            try:
+                analyze.read(Driver(str(path)), None)
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+        self.assertLess(peak, 16 * 2**20)
+
+    def test_a_file_that_is_not_a_valid_image_says_so(self):
+        # before: no Authenticode hash and no word about it (or a hash over bytes the file does not have)
+        good = make_driver(OPEN_DEVICE)
+        lfanew = struct.unpack_from("<I", good, 0x3C)[0]
+        opt = lfanew + 24
+        sec = opt + struct.unpack_from("<H", good, lfanew + 20)[0]
+        headers_past_end = bytearray(good)
+        struct.pack_into("<I", headers_past_end, opt + 60, len(good) + 0x1000)
+        section_past_end = bytearray(good)
+        struct.pack_into("<I", section_past_end, sec + 16, len(good))
+        for name, data, why in (("text", b"hello" * 100, "not a PE file"), ("cut", good[:0x100], "the headers run past the end of the file"),
+                                ("headers", bytes(headers_past_end), "the headers run past the end of the file"),
+                                ("section", bytes(section_past_end), "section 1 runs past the end of the file")):
+            with self.subTest(name):
+                d = judged_file(data)
+                self.assertIsNone(d.auth)
+                self.assertIsNotNone(d.hashes)                          # the file hashes are still matched
+                self.assertIn(f"not a valid driver image: {why}", [f.title for f in d.findings])
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "needs FIFOs")
     def test_fifo_is_not_opened(self):
@@ -282,6 +407,26 @@ class Evidence(unittest.TestCase):
 
 
 class Output(unittest.TestCase):
+    def test_an_argument_argparse_quotes_back_is_escaped(self):
+        # argparse repeats an unknown option in its error, and a file name can start with "-"
+        bad = "--x\x1b]0;pwn\x07\u202e"
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as e:
+            cli.main(["x", bad])
+        self.assertEqual(e.exception.code, 2)
+        self.assertIn("unrecognized arguments: --x\\x1b]0;pwn\\x07\\u202e", err.getvalue())
+        for raw in "\x1b\x07\u202e":
+            self.assertNotIn(raw, err.getvalue())
+
+    def test_exit_codes_as_the_readme_says(self):
+        with tempfile.TemporaryDirectory() as t:
+            code, out, err = quiet_main("--offline", "--db", str(Path(t) / "none.json"), str(Path(t) / "nope.sys"))
+            self.assertEqual((code, out), (2, ""))                  # a named path that does not exist: nothing checked
+            self.assertIn("not found", err)
+            code, out, _ = quiet_main("--offline", "--json", t)       # a folder with no drivers
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out)["drivers"], [])
+
     def test_names_cannot_drive_the_terminal(self):
         d = Driver("C:\\drv\\a\x1b]0;title\x07\u202egnp.sys", service="svc\x1b[8m", state="Running", exists=True,
                    sig={"status": "Valid", "signer": "CN=Vendor\x1b[2J", "company": "Acme\nHIGH     fake.sys",
@@ -293,6 +438,25 @@ class Output(unittest.TestCase):
             self.assertNotIn(mark, out)
         self.assertIn("\\x1b]0;title\\x07\\u202egnp.sys", out)
         self.assertNotIn("\nHIGH     fake.sys", out)
+
+    def test_an_unexpected_error_exits_2_with_an_escaped_traceback(self):
+        # before, a bug raised out of main: exit 1 (which means findings) and a raw traceback
+        with tempfile.TemporaryDirectory() as t, mock.patch.object(analyze, "scan_files", side_effect=RuntimeError("bug \x1b]0;owned\x07 \u202e")):
+            p = Path(t) / "x.sys"
+            p.write_bytes(b"MZ")
+            code, _, err = quiet_main(str(p), "--offline", "--db", str(Path(t) / "none.json"))
+        self.assertEqual(code, 2)                         # the error code, not 1 (findings)
+        self.assertIn("RuntimeError: bug \\x1b]0;owned\\x07 \\u202e", err)
+        self.assertNotIn("\x1b", err)
+
+    def test_unassigned_and_surrogate_code_points_are_escaped(self):
+        # U+0378 and U+2065 are unassigned (Cn) in Unicode 15-17 (Python 3.12-3.15): a newer Unicode may make them
+        # format characters; a lone surrogate would print as "?"; U+E000 is private use (Co) and stays
+        self.assertEqual(cli._clean("a\u0378b\u2065c\ud800d\ue000e"), "a\\u0378b\\u2065c\\ud800d\ue000e")
+        d = Driver("C:\\drv\\x\u2065\ud800.sys", service="s", state="Running", exists=True, sig={"status": "Valid"})
+        d.findings.append(analyze.Finding("low", "t", "d"))
+        out = cli.render([d], {}, [], None, True, 4, color=False)
+        self.assertIn("x\\u2065\\ud800.sys", out)
 
     def test_catalogue_errors_cannot_drive_the_terminal(self):
         with tempfile.TemporaryDirectory() as t, mock.patch.object(lol, "cache_dir", lambda: Path(t)), \
@@ -307,6 +471,145 @@ class Output(unittest.TestCase):
         self.assertNotIn("no known vulnerable", out)
         self.assertIn("not checked against LOLDrivers", out)
 
+
+
+class NetworkPaths(unittest.TestCase):
+    """A service whose file is on a share: opening it would log this account in to that host over SMB. srv.invalid
+    never resolves, and every file call is recorded, so nothing here reaches a network."""
+    SHARE = r"\\srv.invalid\share\evil.sys"
+
+    def recorder(self):
+        calls = []
+        real = {"stat": os.stat, "open": os.open, "exists": os.path.exists}
+
+        def wrap(name):
+            def call(path, *a, **k):
+                calls.append(str(path))
+                if "srv.invalid" in str(path):
+                    if name == "exists":
+                        return False
+                    raise OSError(53, "the network path was not found (recorded, not sent)")
+                return real[name](path, *a, **k)
+            return call
+        patches = [mock.patch("os.stat", wrap("stat")), mock.patch("os.open", wrap("open")),
+                   mock.patch("os.path.exists", wrap("exists"))]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        return calls
+
+    def test_service_path_forms_that_name_a_share(self):
+        self.assertEqual(windows.normalize(r"\??\UNC\srv.invalid\share\a.sys"), r"\\srv.invalid\share\a.sys")
+        for p in (self.SHARE, r"\\?\UNC\srv.invalid\share\a.sys", "//srv.invalid/share/a.sys",
+                  r"\\?\GLOBALROOT\Device\Mup\srv.invalid\a.sys"):
+            self.assertTrue(windows.on_network(p), p)
+        for p in (r"\\?\C:\Windows\System32\drivers\a.sys", r"\\.\C:\a.sys", "System32\\drivers\\a.sys"):
+            self.assertFalse(windows.on_network(p), p)
+        with mock.patch.object(windows, "_drive_type", return_value=4):
+            self.assertTrue(windows.on_network(r"Z:\drivers\a.sys"))
+        with mock.patch.object(windows, "_drive_type", return_value=3):
+            self.assertFalse(windows.on_network(r"C:\Windows\System32\drivers\a.sys"))
+
+    def test_a_share_is_reported_and_never_opened(self):
+        d = Driver(self.SHARE, service="evil", state="Running", remote=True)
+        calls = self.recorder()
+        analyze.run([d], None, {})
+        self.assertEqual([c for c in calls if "srv.invalid" in c], [])
+        self.assertEqual([(f.severity, f.title) for f in d.findings],
+                         [("medium", "driver file on a network share or device path: not opened")])
+        self.assertFalse(d.exists)
+
+    def test_driver_services_wmi_does_not_list_come_from_the_registry(self):
+        # on one Windows 11 machine WMI listed 446 of 450 driver services to a standard user: two whose access list
+        # refused that user, and two more; they are taken from the registry, with their state unknown
+        entries = [("Known", {"Type": 1, "ImagePath": r"\SystemRoot\System32\drivers\known.sys"}),
+                   ("Hidden", {"Type": 1, "Start": 4, "ImagePath": r"\??\C:\Games\AC\hidden.sys", "DisplayName": "H"}),
+                   ("NoImage", {"Type": 2, "Start": 3}),
+                   ("AppSvc", {"Type": 16, "ImagePath": r"C:\x\svc.exe"}), ("NoType", {}),
+                   ("Rel", {"Type": 1, "Start": 3, "ImagePath": r"drivers\rel.sys"}),             # e5-qa review L1
+                   ("Share", {"Type": 1, "Start": 3, "ImagePath": r"\??\UNC\srv.invalid\s\x.sys"})]
+        got = windows.registry_drivers({"known"}, entries)
+        self.assertEqual([(s.name, s.state, s.start, s.path) for s in got],
+                         [("Hidden", "Unknown", "Disabled", r"C:\Games\AC\hidden.sys"),
+                          ("NoImage", "Unknown", "Manual", windows.SYSROOT + r"\System32\drivers\NoImage.sys"),
+                          ("Rel", "Unknown", "Manual", windows.SYSROOT + r"\drivers\rel.sys"),
+                          ("Share", "Unknown", "Manual", r"\\srv.invalid\s\x.sys")])
+        svc = windows.Service("Known", "Known", "Running", "System", r"C:\k.sys", r"C:\k.sys")
+        with tempfile.TemporaryDirectory() as t, \
+                mock.patch.object(windows, "services", return_value=[svc]), \
+                mock.patch.object(windows, "_registry_services", return_value=iter(entries)), \
+                mock.patch.object(windows, "_drive_type", return_value=3), \
+                mock.patch.object(windows, "loaded_modules", return_value=None), \
+                mock.patch.object(windows, "hardening", return_value={}), \
+                mock.patch.object(windows, "signatures", return_value={}), \
+                mock.patch.object(sys, "platform", "win32"):
+            db = Path(t) / "drivers.json"
+            db.write_text(json.dumps(fake_catalogue(md5="0" * 32)))
+            calls = self.recorder()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                cli.main(["--db", str(db), "--json"])
+        listed = {d["service"]: d["state"] for d in json.loads(out.getvalue())["drivers"]}
+        self.assertEqual(listed, {"Known": "Running", "Hidden": "Unknown", "NoImage": "Unknown", "Rel": "Unknown",
+                                  "Share": "Unknown"})
+        self.assertEqual([c for c in calls if "srv.invalid" in c], [])      # the registry's share is never opened
+
+    def test_live_scan_never_touches_the_share(self):
+        sent = []
+        svc = windows.Service("evil", "Evil", "Running", "System", self.SHARE, self.SHARE)
+        with tempfile.TemporaryDirectory() as t, \
+                mock.patch.object(windows, "services", return_value=[svc]), \
+                mock.patch.object(windows, "_registry_services", return_value=iter(())), \
+                mock.patch.object(windows, "loaded_modules", return_value=None), \
+                mock.patch.object(windows, "hardening", return_value={}), \
+                mock.patch.object(windows, "signatures", side_effect=lambda paths: sent.extend(paths) or {}), \
+                mock.patch.object(sys, "platform", "win32"):
+            db = Path(t) / "drivers.json"
+            db.write_text(json.dumps(fake_catalogue(md5="0" * 32)))
+            calls = self.recorder()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                cli.main(["--db", str(db), "--json"])
+        self.assertEqual(([c for c in calls if "srv.invalid" in c], sent), ([], []))
+        drv = json.loads(out.getvalue())["drivers"][0]
+        self.assertEqual((drv["exists"], drv["hashes"]), (False, None))
+        self.assertIn("network share", drv["findings"][0]["title"])
+
+
+class DamagedImagesProperty(unittest.TestCase):
+    """Seeded random damage to a driver image: the Authenticode hash either comes out or fails with PEError, and
+    what Authenticode leaves out (checksum, certificate entry and table) never changes it."""
+
+    def test_damage_gives_a_hash_or_pe_error_never_a_crash(self):
+        import random
+        rnd = random.Random(11)
+        good = make_driver(OPEN_DEVICE + ["MmMapIoSpace"], code=b"\x90" * 50 + b"\xc3")
+        for _ in range(1500):
+            data = bytearray(good[:rnd.randrange(len(good))] if rnd.random() < .3 else good)
+            for _ in range(rnd.randrange(1, 16)):
+                if data:
+                    where = rnd.randrange(min(len(data), 0x400)) if rnd.random() < .7 else rnd.randrange(len(data))
+                    data[where] = rnd.randrange(256)
+            try:
+                pe.authentihashes(bytes(data))
+            except pe.PEError:
+                pass
+            caps.capabilities(bytes(data))
+
+    def test_signing_again_keeps_the_authentihash(self):
+        import random
+        rnd = random.Random(12)
+        good = make_driver(OPEN_DEVICE)
+        base = pe.authentihashes(good)
+        opt = struct.unpack_from("<I", good, 0x3C)[0] + 24
+        for _ in range(50):
+            cert = rnd.randbytes(rnd.randrange(8, 2000))
+            data = bytearray(good + cert)
+            struct.pack_into("<II", data, opt + 112 + 32, len(good), len(cert))
+            struct.pack_into("<I", data, opt + 64, rnd.getrandbits(32))
+            self.assertEqual(pe.authentihashes(bytes(data)), base)
+            data[0x400 + rnd.randrange(0x200)] ^= 0xFF                        # one byte of code
+            self.assertNotEqual(pe.authentihash(bytes(data)), base["sha256"])
 
 if __name__ == "__main__":
     unittest.main()

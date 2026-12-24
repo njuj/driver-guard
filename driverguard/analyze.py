@@ -29,9 +29,10 @@ class Driver:
     path: str
     service: str = ""
     display: str = ""
-    state: str = ""                 # Running | Stopped | "" (a file given on the command line)
+    state: str = ""                 # Running | Stopped | Unknown (registry only) | "" (a file given on the command line)
     start: str = ""
     loaded: bool = False            # in the kernel's module list (administrator only)
+    remote: bool = False            # the system names a share or device path: never opened (no SMB login to it)
     exists: bool = False
     hashes: dict | None = None
     auth: str | None = None
@@ -39,6 +40,7 @@ class Driver:
     sig: dict | None = None
     match: tuple[Entry, str] | None = None
     caps: capslib.Caps | None = None
+    image_error: str | None = None  # why the Authenticode hash could not be computed
     findings: list[Finding] = field(default_factory=list)
 
     @property
@@ -54,9 +56,18 @@ class Driver:
         return min((f.severity for f in self.findings), key=SEVERITIES.index, default="")
 
 
+def device_path(path: str) -> bool:
+    """A path in the device namespace (\\\\.\\, \\\\?\\ or \\??\\ not followed by a drive letter): not a file. Even
+    os.stat opens it on Windows, which for \\\\.\\pipe\\x connects to the pipe's server, so it is never touched."""
+    p = path.replace("/", "\\")
+    return bool(re.match(r"(\\\\[?.]|\\\?\?)\\(?![A-Za-z]:\\)", p))      # \\.\C:\x.sys is a file, as in on_network
+
+
 def _not_read(d: Driver, mode: int, size: int) -> bool:
     if not stat.S_ISREG(mode):
-        d.findings.append(Finding("info", "not a regular file, not read", confidence="confirmed"))
+        # a driver path naming a device, pipe or folder is odd, and nothing about it was checked: shown, not hidden
+        d.findings.append(Finding("low", "not a regular file, not read", "not hashed or checked against LOLDrivers",
+                                  "confirmed"))
     elif size > MAX_FILE:
         d.findings.append(Finding("low", f"not read: {size / 2**20:.0f} MB, over the {MAX_FILE // 2**20} MB limit",
                                   "not hashed or checked against LOLDrivers", "confirmed"))
@@ -67,6 +78,11 @@ def _not_read(d: Driver, mode: int, size: int) -> bool:
 
 
 def read(d: Driver, catalogue: Catalogue | None) -> None:
+    if d.remote:
+        return
+    if device_path(d.path):
+        _not_read(d, 0, 0)                               # mode 0: not a regular file, without asking the device
+        return
     try:
         st = os.stat(d.path)
         if _not_read(d, st.st_mode, st.st_size):
@@ -77,21 +93,24 @@ def read(d: Driver, catalogue: Catalogue | None) -> None:
             st = os.fstat(f.fileno())
             if _not_read(d, st.st_mode, st.st_size):
                 return
-            data = f.read(MAX_FILE + 1)
+            data = f.read(st.st_size + 1)                    # not MAX_FILE + 1: Python reserves what it is asked for
+            if len(data) > st.st_size:                       # it grew since fstat: read on, still bounded
+                data += f.read(MAX_FILE + 1 - len(data))
         if _not_read(d, st.st_mode, len(data)):
             return
     except OSError as e:
         d.exists = os.path.exists(d.path)
         if d.exists:
-            d.findings.append(Finding("info", "could not read the file", str(e), "confirmed"))
+            d.findings.append(Finding("low", "could not read the file",               # shown: nothing was checked
+                                      f"{e}; not hashed or checked against LOLDrivers", "confirmed"))
         return
     d.exists = True
     d.hashes = pe.file_hashes(data)
     try:
         auth = pe.authentihashes(data)
         d.auth, d.auth_sha1 = auth["sha256"], auth["sha1"]
-    except pe.PEError:
-        d.auth = None
+    except pe.PEError as e:
+        d.auth, d.image_error = None, str(e)
     d.caps = capslib.capabilities(data)
     if catalogue:
         d.match = catalogue.by_hash(d.hashes, d.auth, d.auth_sha1)
@@ -149,9 +168,12 @@ def judge(d: Driver, catalogue: Catalogue | None) -> None:
                          "Keep it only if you use the hardware or tool it came with" +
                          (f"; it also can: {capslib.WORDS['msr']}" if "msr" in c.found else ""),
                          "suspicious", c.evidence + ([f"file name listed in LOLDrivers {same.id}"] if same else [])))
-    if c and not c.complete:
-        f.append(Finding("low", f"import table past {capslib.MAX_THUNKS} entries: what it can do was not fully read",
-                         confidence="confirmed"))
+    if d.image_error:
+        f.append(Finding("low", f"not a valid driver image: {d.image_error}",
+                         "its Authenticode hash could not be computed, so LOLDrivers was matched by file hash only" +
+                         ("" if c else ", and what it can do was not read"), "confirmed"))
+    if c and c.gap:
+        f.append(Finding("low", c.gap, confidence="confirmed"))
 
     if d.sig and not d.match:
         status, signer = d.sig.get("status", ""), d.sig.get("signer", "")
@@ -165,7 +187,13 @@ def judge(d: Driver, catalogue: Catalogue | None) -> None:
         elif status and status != "Valid":
             f.append(Finding("low", f"signature not trusted ({status})", signer, "confirmed", why))
 
-    if d.exists:
+    if d.remote:
+        f.append(Finding("medium" if d.running else "low", "driver file on a network share or device path: not opened",
+                         f"{d.path}. Drivers belong on the system disk; reading it would send this account's "
+                         "Windows credentials to the host it names, so it was not hashed, checked against "
+                         "LOLDrivers or verified", "suspicious",
+                         [f"{'service' if d.service else 'module'} path is not a local file: {d.path}"]))
+    elif d.exists:
         risk = _location(d.path)
         if risk:
             f.append(Finding(risk, "driver kept in a folder ordinary programs can write to",
@@ -173,7 +201,9 @@ def judge(d: Driver, catalogue: Catalogue | None) -> None:
                              "or the driver store", "suspicious",
                              ["judged by the path; the folder's access list is not read"]))
         stem, _, ext = d.filename.rpartition(".")
-        if ext.lower() not in ("sys", "dll"):
+        if device_path(d.path):
+            pass                                         # a pipe or device: its name is not a file name
+        elif ext.lower() not in ("sys", "dll"):
             f.append(Finding("low", f"driver file without a .sys extension (.{ext or 'none'})", confidence="weak"))
         elif re.fullmatch(r"[0-9a-f]{8,}", stem.lower()):
             f.append(Finding("low", "random-looking file name", confidence="weak"))
@@ -203,7 +233,7 @@ def hardening(h: dict) -> list[Finding]:
 def scan_files(paths: list[str]) -> list[Driver]:
     out = []
     for p in paths:
-        if os.path.isdir(p):
+        if not device_path(p) and os.path.isdir(p):
             for root, _, files in os.walk(p):
                 out += [Driver(os.path.join(root, n)) for n in sorted(files)
                         if n.lower().endswith((".sys", ".bin", ".dat", ".tmp")) or "." not in n]

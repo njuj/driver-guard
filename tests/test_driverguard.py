@@ -203,12 +203,22 @@ class NormalizeTest(unittest.TestCase):
                  r"System32\drivers\a.sys": root + r"\System32\drivers\a.sys",
                  r"\??\C:\Tools\a.sys": r"C:\Tools\a.sys",
                  r'"C:\Program Files\V\a.sys"': r"C:\Program Files\V\a.sys",
-                 r"%windir%\a.sys": root + r"\a.sys"}
+                 r"%windir%\a.sys": root + r"\a.sys",
+                 r"drivers\a.sys": root + r"\drivers\a.sys",           # any relative path, not only system32\
+                 r"\??\UNC\srv.invalid\s\a.sys": r"\\srv.invalid\s\a.sys"}
         for raw, want in cases.items():
             self.assertEqual(windows.normalize(raw), want, raw)
 
 
 class CliTest(unittest.TestCase):
+    def test_version_names_the_tool(self):
+        # the form regtrace, evtx-hunter and panoptes print ("<tool> <version>"), not the bare version
+        from driverguard import __version__
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as e:
+            cli.main(["--version"])
+        self.assertEqual((e.exception.code, out.getvalue()), (0, f"driver-guard {__version__}\n"))
+
     def test_folder_scan_finds_a_listed_file(self):
         with tempfile.TemporaryDirectory() as t:
             sample = Path(t) / "drivers" / "oldtool.sys"
@@ -259,6 +269,10 @@ class WindowsTest(unittest.TestCase):
 
     def test_live_inventory(self):
         svcs = windows.services()
+        # the registry, read straight: every driver service key this user can open
+        everything = {s.name.lower() for s in windows.registry_drivers(set())}
+        self.assertGreater(len(everything), 50)
+        self.assertIn("tcpip", everything)
         self.assertGreater(len(svcs), 50)
         self.assertTrue(any(s.name.lower() == "tcpip" and s.state == "Running" for s in svcs))
         sig = windows.signatures([str(SYSDRV / "tcpip.sys")])

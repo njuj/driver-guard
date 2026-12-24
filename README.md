@@ -108,12 +108,19 @@ driver-guard --offline             # never download
 driver-guard --db drivers.json     # a LOLDrivers drivers.json you already have
 ```
 
-Exit codes: `0` nothing at `--fail-on` level (default `high`) or worse, `1` found, `2` could not run.
+Exit codes: `0` nothing at `--fail-on` level (default `high`) or worse, `1` found, `2` could not run: a bad
+option, a named path that does not exist (nothing is checked then), checking this PC on a system other than
+Windows, or an unexpected error (a bug: Python's traceback, escaped, on stderr). A file that exists but cannot be
+read, or is not a valid driver image, is a `low` finding, not an error. A folder with no drivers in it gives
+`0 drivers` and exit `0`.
 The catalogue (about 36 MB) is downloaded once and kept as a small index in
 `%LOCALAPPDATA%\driver-guard`.
 
-Run it as administrator to also see drivers loaded without a service entry; without it, everything
-registered as a service is still checked.
+Run it as administrator to also see drivers loaded without a service entry. Without it, every driver service
+whose registry key the user can open is checked: Windows' service list (WMI) leaves some out for a standard
+user (on one Windows 11 machine 4 of 450: two whose access list refuses the user, the file-system recognizer and
+one third-party kernel driver), so driver-guard reads the registry too and lists those with state `Unknown`.
+A service key the user cannot open stays unseen (there were none on that machine).
 
 ```
 pip install git+https://github.com/njuj/driver-guard
@@ -151,15 +158,20 @@ used), `authentihash_sha1`, `loldrivers.verified`, `capabilities.evidence`, `cap
 * **Read-only.** It never loads, unloads, starts or stops a driver and never opens a handle to one. It reads
   driver files as data, asks Windows for its driver services, loaded module names and signature verdicts,
   and reads three registry values.
+* **No logins to other machines.** A driver service or loaded module whose path is on a share (`\\host\share`,
+  `\??\UNC\...`, a drive letter mapped to a share) or another `\\?\`/`\\.\` form is never opened or sent for a
+  signature check: opening it would log this account in to that host over SMB. It is reported instead
+  (`medium` if it is running, `low` if not), and its hashes, catalogue match and signature stay unknown.
+  Files you name on the command line are read wherever they are.
 * **Bounded work on forged files.** Driver files are attacker-controlled input, so what their headers
   ask for is bounded:
 
   | Limit | Value |
   |---|---|
-  | driver file read | 512 MB (the largest driver on the test PC, an NVIDIA display driver, is 98 MB); a bigger file is reported at `low` as not read |
+  | driver file read | 512 MB (the largest driver on the test PC, an NVIDIA display driver, is 98 MB); a bigger file is reported at `low` as not read; only the file's own size is allocated (a live scan of this PC's 446 drivers peaked at 121 MB, 539 MB before) |
   | sections read for capabilities | 96, the Windows loader's own limit; overlapping code sections are searched once |
-  | import descriptors and entries | 16,384 (Windows' tcpip.sys has 818 imports); a longer table is reported at `low`: what the driver can do was not fully read |
-  | Authenticode hash | not computed when the sections overlap (the file hashes are still matched) |
+  | import descriptors and entries | 16,384 (Windows' tcpip.sys has 818 imports); a longer table, or one that points outside the file's data, is reported at `low`: what the driver can do was not fully read |
+  | Authenticode hash | not computed when the file is not a PE image, its headers or a section run past the end of the file, or the sections together cover more than the file; reported at `low` as *not a valid driver image* (the file hashes are still matched) |
   | catalogue download | 128 MB |
 
   Measured on forged files before and after these limits: a 4.8 MB driver with 20,000 sections that all
@@ -171,7 +183,7 @@ used), `authentihash_sha1`, `loldrivers.verified`, `capabilities.evidence`, `cap
   catalogue at all, the report ends with "not checked against LOLDrivers", never "no known vulnerable
   drivers", and the JSON has `"catalogue": null`.
 * **Terminal safety.** Paths, service names, a driver's version information, signer names and catalogue
-  text, and catalogue error messages, are printed with control characters and bidi or invisible marks escaped (`\x1b`, `\u202e`): a file
+  text, and catalogue error messages, are printed with control characters, bidi or invisible marks, lone surrogates and code points unassigned in the running Python's Unicode escaped (`\x1b`, `\u202e`, `\u2065`): a file
   or service name cannot move the cursor, retitle the terminal, hide a line or reverse a name. The JSON
   output escapes them as JSON does.
 * **Known limitations.**
@@ -186,6 +198,8 @@ used), `authentihash_sha1`, `loldrivers.verified`, `capabilities.evidence`, `cap
   - The location check goes by the path (Temp, a user folder, ProgramData); it does not read the
     folder's access list.
   - The FIFO test runs on Linux and macOS only (Windows has no FIFOs in the file system).
+  - The share check reads the path and the drive type. A local folder that is a symbolic link to a share
+    is not caught (making one needs administrator rights or Developer Mode).
 
 ## Tests
 
@@ -198,8 +212,9 @@ minimal driver images built in the test (an open device with each weapon, an acc
 `wrmsr` byte pair alone, a Windows-signed driver) and on 400 randomly damaged files; on Windows the Authenticode
 hash is checked against Windows' own on real drivers, and the live inventory is read. `tests/test_hostile.py`
 holds forged drivers (overlapping sections, import tables past the limit or behind 64 descriptors), damaged
-catalogues, a catalogue server answering more than the limit, and names carrying terminal escapes and bidi
-marks.
+catalogues, a catalogue server answering more than the limit, names carrying terminal escapes and bidi
+marks, a service on a share (every file call is recorded; the share's name never resolves), 1,500 more seeded
+random damages for the Authenticode hash, and 50 seeded re-signings that must leave it unchanged.
 
 ## License
 

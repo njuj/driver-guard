@@ -1,5 +1,55 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- `--version` prints `driver-guard 0.3.0`, the tool's name and version, as regtrace, evtx-hunter and panoptes do;
+  before it printed the bare version.
+
+### Security
+- A usage error printed the argument argparse quotes back raw: an unknown option such as a file name that starts with
+  `-` could carry terminal escapes or bidi marks to stderr. The error text is now escaped like the rest of the output.
+- An import descriptor whose thunks or names point outside the file's data no longer ends the import walk: the
+  next descriptors are still read, so a weapon imported after a damaged descriptor is still seen (the table is
+  still reported as not fully read). Stopping at the first one hid a BYOVD candidate.
+- A relative driver ImagePath other than `system32\...` (for example `drivers\x.sys`) is resolved against
+  SystemRoot, as Windows does; it was looked up in the current folder. None on the test PC.
+- A driver file that exists but cannot be read (locked, or its access list refuses the user) is now a `low`
+  finding, "could not read the file ... not hashed or checked against LOLDrivers". It was `info`, hidden without
+  `--all`, so the report showed the driver with no word that it was never checked.
+- A driver path that names something other than a regular file (a folder, a device, a pipe) is now `low` too,
+  "not a regular file, not read ... not hashed or checked against LOLDrivers", for the same reason; it was `info`.
+  A device-namespace path (`\\.\`, `//./`, `\\?\` or `\??\` not followed by a drive letter, such as a pipe; `\\.\C:\...`
+  and `\\?\C:\...` are files and are read) is recognised by its form, gets no file-name findings, and is not even stat'ed: on Windows `os.stat` opens the path, which for `\\.\pipe\x` connected
+  to the pipe's server (e1-terminal). Any other path is stat'ed first (which on Windows opens a handle briefly)
+  and read only when it is a regular file.
+- An import table that points outside the file's data (its directory, a descriptor's thunks or a name) is now
+  reported at `low` as not fully read, like one past the entry limit. Before, the imports that could not be read
+  were dropped without a word, so a weapon there went unseen. 943 real drivers of one Windows 11 PC read the same.
+- A driver file that is not a valid PE image (not a PE, cut short, headers or a section past the end of the file,
+  sections that together cover more than the file) is now reported at `low` as *not a valid driver image*: its Authenticode hash cannot be
+  computed, so LOLDrivers was matched by file hash only, which the report did not say. Headers or a section past
+  the end of the file used to give an Authenticode hash over bytes the file does not have. On 943 real drivers of
+  one Windows 11 PC the hash is unchanged and none is newly refused.
+- Reading a driver allocated the whole 512 MB read limit, whatever the file's size (Python reserves what
+  `read(n)` asks for): a live scan peaked at 539 MB. It now reads the file's size, still bounded: 121 MB.
+- An unexpected error (a bug) now exits 2, the documented error code, with Python's traceback escaped like the
+  rest of the output. Before, it left main: exit 1, which means findings, and the traceback, which can quote
+  the input, raw on stderr.
+- Driver services that Windows' service list (WMI `Win32_SystemDriver`) does not show a standard user are now
+  read from the registry and checked, with state `Unknown`. On one Windows 11 machine WMI listed 446 of 450
+  driver services: two whose access list refuses the user, the file-system recognizer and one third-party kernel
+  driver were left out, and a driver registered that way was never checked. The README said every registered
+  service was.
+- Terminal output also escapes lone surrogates (a Windows path may hold one; it printed as `?`) and code points
+  unassigned in the running Python's Unicode (category Cn, for example U+2065), which a newer Unicode may make
+  format characters. Private-use characters stay as they are. JSON output already escaped both.
+- A driver service whose path named a share (`\\host\share\x.sys`) was opened, hashed and sent to
+  PowerShell for its signature, which logs the account running driver-guard (usually an administrator) in to
+  that host over SMB. Setting a service's path needs administrator rights or a service whose access list
+  is too loose. Such paths are now reported (`medium` if running, `low` if not) and never opened.
+  `\??\UNC\host\share` service paths were read as a relative `UNC\...` path; they now come out as the share.
+
 ## 0.3.0
 
 ### Security

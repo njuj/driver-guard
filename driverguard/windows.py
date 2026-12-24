@@ -29,13 +29,28 @@ class Service:
 def normalize(raw: str) -> str:
     """\\SystemRoot\\..., \\??\\C:\\..., system32\\drivers\\x.sys, quoted -> a plain Windows path."""
     p = raw.strip().strip('"')
+    p = re.sub(r"(?i)^\\\?\?\\UNC\\", r"\\\\", p)          # \??\UNC\host\share: a share, not a relative path
     p = re.sub(r"^\\\?\?\\", "", p)
     p = re.sub(r"(?i)^(\\SystemRoot|%SystemRoot%|%windir%)\\", lambda m: SYSROOT + "\\", p)
-    if re.match(r"(?i)^system32\\", p):
-        p = SYSROOT + "\\" + p
     if re.match(r"(?i)^\\Windows\\", p):
         p = SYSROOT[:2] + p
+    if p and not re.match(r"^[A-Za-z]:|^\\", p):        # relative (system32\..., drivers\...): Windows uses SystemRoot
+        p = SYSROOT + "\\" + p
     return p
+
+
+def on_network(path: str) -> bool:
+    """True when opening the path would go over SMB, which sends this user's credentials to the host named in it:
+    a UNC path (\\\\host\\share, \\\\?\\UNC\\...) or a drive letter Windows maps to a share. Other \\\\?\\ and \\\\.\\
+    forms that are not a drive letter (GLOBALROOT, pipes) count too: they are not plain files either."""
+    p = path.replace("/", "\\")
+    if p.startswith("\\\\"):
+        return not re.match(r"\\\\[?.]\\[A-Za-z]:\\", p)
+    return bool(re.match(r"[A-Za-z]:\\", p)) and _drive_type(p[:3]) == 4      # DRIVE_REMOTE
+
+
+def _drive_type(root: str) -> int:
+    return ctypes.windll.kernel32.GetDriveTypeW(root) if sys.platform == "win32" else 0
 
 
 def _powershell(script: str, stdin: str = "", timeout: float = 600) -> str:
@@ -87,6 +102,49 @@ def services() -> list[Service]:
         items = [items]
     return [Service(i.get("name") or "", i.get("display") or "", i.get("state") or "", i.get("start") or "",
                     i.get("path") or "", normalize(i.get("path") or "")) for i in items]
+
+
+START = {0: "Boot", 1: "System", 2: "Auto", 3: "Manual", 4: "Disabled"}
+
+
+def _registry_services():
+    """(name, {Type, Start, ImagePath, DisplayName}) for every service key this user can open."""
+    try:
+        import winreg
+        root = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services")
+    except (ImportError, OSError):
+        return
+    with root:
+        for i in range(winreg.QueryInfoKey(root)[0]):
+            name = winreg.EnumKey(root, i)
+            values = {}
+            try:
+                with winreg.OpenKey(root, name) as k:
+                    for v in ("Type", "Start", "ImagePath", "DisplayName"):
+                        try:
+                            values[v] = winreg.QueryValueEx(k, v)[0]
+                        except OSError:
+                            pass
+            except OSError:
+                continue
+            yield name, values
+
+
+def registry_drivers(known: set[str], entries=None) -> list[Service]:
+    """Driver services in the registry that Win32_SystemDriver did not list. A standard user does not see a service
+    whose access list refuses it, and WMI left out two more (the file-system recognizer, a third-party kernel driver):
+    4 of 450 driver services on one Windows 11 machine. Their state is not known here, so it is "Unknown"."""
+    out = []
+    for name, v in _registry_services() if entries is None else entries:
+        typ = v.get("Type")
+        if name.lower() in known or not isinstance(typ, int) or typ not in (1, 2, 8):   # kernel, file system, recognizer
+            continue
+        image = v.get("ImagePath")
+        raw = image if isinstance(image, str) and image.strip() else f"System32\\drivers\\{name}.sys"   # Windows' default
+        display = v.get("DisplayName")
+        out.append(Service(name, display if isinstance(display, str) else "", "Unknown", START.get(v.get("Start"), ""),
+                           raw, normalize(raw)))
+    return out
 
 
 def signatures(paths: list[str]) -> dict[str, dict]:
